@@ -11,7 +11,9 @@
 
 extern crate alloc;
 
+pub mod console;
 pub mod dsp_engine;
+pub mod fat_fs;
 pub mod fpu;
 pub mod hda;
 pub mod router;

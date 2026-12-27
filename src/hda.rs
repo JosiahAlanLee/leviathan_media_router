@@ -37,6 +37,26 @@ pub const HDA_FMT_48K_16BIT_STEREO: u16 = 0x0011;
 /// Non-zero Output Stream Tag (`1..=15`) binding the controller SD to the DAC.
 pub const HDA_OUTPUT_STREAM_TAG: u8 = 1;
 
+/// Intel HDA `SET_PIN_WIDGET_CONTROL` (`0x707`) payload asserting both
+/// `OUT_EN` (`0x40`) and `HP_EN` (`0x80` low-impedance headphone / laptop
+/// speaker buffer drive). Codecs without an HP buffer on a line-out pin
+/// ignore bit 7 per HDA Rev 1.0a §7.3.3.13, while Realtek/Conexant/Cirrus
+/// laptop codecs that gate headphone or class-D speaker buffers on `HP_EN`
+/// without setting `PIN_CAP[3]` unmute reliably.
+pub const HDA_PIN_CTL_OUT_HP: u8 = 0xc0;
+
+/// Computes the `SET_PIN_WIDGET_CONTROL` (`0x707`) byte for a Pin Complex
+/// given its `PIN_CAP` (`0xF00_0C`) parameter word, returning `Some(0xC0)`
+/// for every output-capable pin (`PIN_CAP[4] != 0`) and `None` otherwise.
+#[inline]
+pub const fn output_pin_widget_control(pin_cap: u32) -> Option<u8> {
+    if (pin_cap & 0x0010) != 0 {
+        Some(HDA_PIN_CTL_OUT_HP)
+    } else {
+        None
+    }
+}
+
 /// Audio DMA lives outside all four NIC windows.
 pub const HDA_IOVA_BASE: u64 = AUX_DMA_IOVA_BASE;
 /// Page 0: `CORB` (`0x000..0x400`) + `RIRB` (`0x800..0x1000`) (`ReadWrite`).
@@ -788,9 +808,11 @@ impl HdaController {
             None => return Err(HdaError::NoDacFound),
         };
 
-        // Power AFG to D0 (`SET_POWER_STATE = 0x705_00`) and query default Output Amp Cap (`0xF00_12`).
+        // Power AFG to D0 (`SET_POWER_STATE = 0x705_00`), assert AFG-level external
+        // amplifier power (`SET_EAPD_BTLENABLE = 0x70C_02`), and query default Output Amp Cap (`0xF00_12`).
         // SAFETY: CORB/RIRB live.
         let _ = unsafe { self.cmd(cad, afg_nid, 0x70500, delay_us) };
+        let _ = unsafe { self.cmd(cad, afg_nid, 0x70c02, delay_us) };
         delay_us(100);
         let afg_amp_cap = unsafe { self.cmd(cad, afg_nid, 0xf0012, delay_us) }.unwrap_or(0);
         let widgets = unsafe { self.cmd(cad, afg_nid, 0xf0004, delay_us)? };
@@ -863,20 +885,23 @@ impl HdaController {
                 // 0x4: Pin Complex
                 0x4 => {
                     let pin_cap = unsafe { self.cmd(cad, nid, 0xf000c, delay_us) }.unwrap_or(0);
-                    let out_capable = (pin_cap & 0x0010) != 0;
-                    if out_capable {
-                        let hp_capable = (pin_cap & 0x0008) != 0;
-                        let eapd_capable = (pin_cap & 0x0001_0000) != 0;
-                        if eapd_capable {
-                            let _ = unsafe { self.cmd(cad, nid, 0x70c02, delay_us) };
-                        }
-                        // SET_PIN_WIDGET_CONTROL (0x707): OUT_EN (0x40) | optional HP_EN (0x80).
-                        let pin_ctl = if hp_capable { 0xc0u32 } else { 0x40u32 };
-                        let _ = unsafe { self.cmd(cad, nid, 0x70700 | pin_ctl, delay_us) };
+                    if let Some(pin_ctl) = output_pin_widget_control(pin_cap) {
+                        // Unconditionally assert EAPD (`0x70C_02`) and `0xC0` (`OUT_EN | HP_EN`)
+                        // so laptop headphone amps and class-D speaker buffers unmute even when
+                        // vendor `PIN_CAP` omits optional HP/EAPD capability bits.
+                        let _ = unsafe { self.cmd(cad, nid, 0x70c02, delay_us) };
+                        let _ =
+                            unsafe { self.cmd(cad, nid, 0x70700 | u32::from(pin_ctl), delay_us) };
                         if out_amp {
                             let gain =
                                 unsafe { self.unity_out_amp_gain(cad, nid, afg_amp_cap, delay_us) };
                             let _ = unsafe { self.cmd(cad, nid, 0x3b000 | gain, delay_us) };
+                        }
+                        if in_amp {
+                            for idx in 0..2u32 {
+                                let _ =
+                                    unsafe { self.cmd(cad, nid, 0x37000 | (idx << 8), delay_us) };
+                            }
                         }
                         pins = pins.saturating_add(1);
                     }
@@ -1065,6 +1090,20 @@ mod tests {
         assert_eq!(
             encode_verb(0, 2, 0x20000 | (HDA_FMT_48K_16BIT_STEREO as u32)),
             0x0022_0011
+        );
+    }
+
+    #[test]
+    fn output_pin_control_enables_headphone_amp_0xc0_on_output_widgets() {
+        // Input-only mic pin (`IN_CAP = 0x20`, `OUT_CAP = 0`): untouched.
+        assert_eq!(output_pin_widget_control(0x0000_0020), None);
+        // Line-out / speaker pin (`OUT_CAP = 0x10`, `HP_CAP = 0`): still drives `0xC0` (`OUT_EN | HP_EN`).
+        assert_eq!(output_pin_widget_control(0x0000_0010), Some(0xc0));
+        // Headphone + EAPD pin (`EAPD = 0x10000 | OUT_CAP = 0x10 | HP_CAP = 0x08`): drives `0xC0`.
+        assert_eq!(output_pin_widget_control(0x0001_0018), Some(HDA_PIN_CTL_OUT_HP));
+        assert_eq!(
+            encode_verb(0, 0x14, 0x70700 | u32::from(HDA_PIN_CTL_OUT_HP)),
+            0x0147_07c0
         );
     }
 }

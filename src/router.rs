@@ -359,6 +359,7 @@ pub struct RouterMetrics {
     pub echo_replies: u64,
     pub tcp_inspections: u64,
     pub tcp_commands: u64,
+    pub local_commands: u64,
 }
 
 const TCP_LINE_CAP: usize = 256;
@@ -513,6 +514,11 @@ impl DualFabricRouter {
     #[inline]
     pub const fn route_count(&self) -> usize {
         self.route_count
+    }
+
+    #[inline]
+    pub const fn routes(&self) -> &[Option<StudioRoute>; MAX_STUDIO_ROUTES] {
+        &self.routes
     }
 
     #[inline]
@@ -862,6 +868,7 @@ impl DualFabricRouter {
                 }
                 self.execute_control_line(
                     trimmed,
+                    true,
                     score,
                     local_word,
                     audio_timing,
@@ -903,8 +910,11 @@ impl DualFabricRouter {
         reply.sent == reply.len
     }
 
+    /// Executes one control command line locally (from the UEFI keyboard shell or
+    /// a FAT32 `.CFG` script) using the exact `TCP :9480` command grammar without
+    /// incrementing remote wire `tcp_inspections`.
     #[allow(clippy::too_many_arguments)]
-    fn execute_control_line<S: ScoreControl>(
+    pub fn exec_command_line<S: ScoreControl>(
         &mut self,
         line: &str,
         score: &mut S,
@@ -912,9 +922,99 @@ impl DualFabricRouter {
         audio_timing: AudioTiming,
         heap_stats: ArenaStats,
         now_us: u64,
+        out: &mut dyn FmtWrite,
+    ) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            return;
+        }
+        let mut reply = AsciiBuf::new();
+        self.execute_control_line(
+            trimmed,
+            false,
+            score,
+            local_word,
+            audio_timing,
+            heap_stats,
+            now_us,
+            &mut reply,
+        );
+        if reply.overflowed {
+            let _ = writeln!(out, "ERR reply_too_long");
+        } else if let Ok(s) = core::str::from_utf8(&reply.buf[..reply.len]) {
+            let _ = out.write_str(s);
+        }
+    }
+
+    /// Serializes live Score tempo/pattern/transport, 8-lane `SynthRack` machines
+    /// and mixer strips, and active ByteBus Studio routes as a deterministic,
+    /// replayable `.CFG` script compatible with `LOAD` and `TCP :9480`.
+    pub fn format_current_config<S: ScoreControl>(&self, score: &S, out: &mut dyn FmtWrite) {
+        let snap = score.score_snapshot();
+        let _ = writeln!(out, "# LEVIATHAN-EFI v0.2 live workstation config");
+        let _ = writeln!(out, "BPM {}.{}", snap.bpm_tenths / 10, snap.bpm_tenths % 10);
+        let _ = writeln!(out, "PATTERN NOW {}", snap.active_pattern);
+        let _ = writeln!(out, "FILL {}", if snap.fill_active { "ON" } else { "OFF" });
+        let _ = writeln!(
+            out,
+            "RX {}",
+            if self.receive_selected { "ON" } else { "OFF" }
+        );
+        let _ = writeln!(out, "{}", if snap.playing { "PLAY" } else { "STOP" });
+        let lane_total = score.lane_count();
+        for lane in 0..lane_total {
+            if let Some(ls) = score.lane_snapshot(lane) {
+                let _ = writeln!(out, "LANE {} MACHINE {}", ls.lane, ls.machine_slug);
+                let _ = writeln!(
+                    out,
+                    "LANE {} MIX {} {} {} {}",
+                    ls.lane,
+                    FmtMillis(ls.level_millis),
+                    FmtMillis(ls.pan_millis),
+                    FmtMillis(ls.delay_send_millis),
+                    FmtMillis(ls.fx_send_millis),
+                );
+                let _ = writeln!(
+                    out,
+                    "LANE {} AUDIBLE {}",
+                    ls.lane,
+                    if ls.audible { "ON" } else { "OFF" }
+                );
+            }
+        }
+        let _ = writeln!(out, "ROUTE CLEAR");
+        for rt in self.routes.iter().flatten() {
+            let _ = writeln!(
+                out,
+                "ROUTE SET {} {} {} {} {} {} {}",
+                rt.source_fabric.as_str(),
+                rt.source_peer,
+                rt.source_stream,
+                rt.dest_fabric.as_str(),
+                rt.dest_peer,
+                rt.dest_stream,
+                rt.op,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_control_line<S: ScoreControl>(
+        &mut self,
+        line: &str,
+        is_remote_tcp: bool,
+        score: &mut S,
+        local_word: Option<u8>,
+        audio_timing: AudioTiming,
+        heap_stats: ArenaStats,
+        now_us: u64,
         reply: &mut AsciiBuf,
     ) {
-        self.metrics.tcp_commands = self.metrics.tcp_commands.saturating_add(1);
+        if is_remote_tcp {
+            self.metrics.tcp_commands = self.metrics.tcp_commands.saturating_add(1);
+        } else {
+            self.metrics.local_commands = self.metrics.local_commands.saturating_add(1);
+        }
         let mut words = line.split_ascii_whitespace();
         let verb = match words.next() {
             Some(v) => v,
@@ -953,7 +1053,9 @@ impl DualFabricRouter {
                 heap_stats.large_free_bytes + heap_stats.unallocated_tail_bytes,
                 heap_stats.oom_failures,
             );
-            self.metrics.tcp_inspections = self.metrics.tcp_inspections.saturating_add(1);
+            if is_remote_tcp {
+                self.metrics.tcp_inspections = self.metrics.tcp_inspections.saturating_add(1);
+            }
             return;
         }
 
@@ -2482,5 +2584,133 @@ mod tests {
                 assert!(blocked, "test did not exercise a blocked send");
             }
         }
+    }
+    fn make_workstation_test_cfg() -> RouterConfig {
+        RouterConfig {
+            control_ip: Ipv4Addr::new(192, 168, 77, 2),
+            bytebus_port: DEFAULT_BYTEBUS_PORT,
+            control_peer: SocketAddrV4::new(Ipv4Addr::new(192, 168, 77, 1), DEFAULT_RELAY_PORT),
+            synth_fabric: Some(SynthFabricConfig {
+                local_ip: Ipv4Addr::new(192, 168, 78, 2),
+                synth_peer: SocketAddrV4::new(Ipv4Addr::new(192, 168, 78, 1), DEFAULT_BYTEBUS_PORT),
+                prf_secret: [0x78; 16],
+            }),
+            tx_stream: 1,
+            rx_stream: 3,
+            receive_selected: true,
+            session_entropy: 0x51e7_1a74_a402,
+            control_prf_secret: [0x42; 16],
+        }
+    }
+
+    #[test]
+    fn local_exec_command_line_and_config_snapshot_round_trip_cleanly() {
+        let mut src_router = DualFabricRouter::new(make_workstation_test_cfg()).unwrap();
+        let mut src_dsp = crate::dsp_engine::BareMetalDspEngine::new_boot_demo();
+        let timing = AudioTiming::default();
+        let heap = ArenaStats::default();
+
+        let mut out = alloc::string::String::new();
+        src_router.exec_command_line(
+            "BPM 142.5",
+            &mut src_dsp,
+            None,
+            timing,
+            heap,
+            10_000,
+            &mut out,
+        );
+        src_router.exec_command_line(
+            "PATTERN NOW 2",
+            &mut src_dsp,
+            None,
+            timing,
+            heap,
+            10_000,
+            &mut out,
+        );
+        src_router.exec_command_line(
+            "FILL ON",
+            &mut src_dsp,
+            None,
+            timing,
+            heap,
+            10_000,
+            &mut out,
+        );
+        src_router.exec_command_line("RX OFF", &mut src_dsp, None, timing, heap, 10_000, &mut out);
+        src_router.exec_command_line(
+            "LANE 1 MACHINE acid",
+            &mut src_dsp,
+            None,
+            timing,
+            heap,
+            10_000,
+            &mut out,
+        );
+        src_router.exec_command_line(
+            "LANE 1 MIX 0.850 -0.250 0.400 0.150",
+            &mut src_dsp,
+            None,
+            timing,
+            heap,
+            10_000,
+            &mut out,
+        );
+        src_router.exec_command_line(
+            "LANE 3 MUTE ON",
+            &mut src_dsp,
+            None,
+            timing,
+            heap,
+            10_000,
+            &mut out,
+        );
+        src_router.exec_command_line(
+            "ROUTE SET ctrl0 192.168.77.1:9488 2 synth1 192.168.78.1:9489 102 inv",
+            &mut src_dsp,
+            None,
+            timing,
+            heap,
+            10_000,
+            &mut out,
+        );
+        src_router.exec_command_line("STATUS", &mut src_dsp, None, timing, heap, 10_000, &mut out);
+        assert_eq!(src_router.metrics().tcp_inspections, 0);
+        assert_eq!(src_router.metrics().tcp_commands, 0);
+        assert_eq!(src_router.metrics().local_commands, 9);
+
+        let mut cfg_script = alloc::string::String::new();
+        src_router.format_current_config(&src_dsp, &mut cfg_script);
+
+        let mut dst_router = DualFabricRouter::new(make_workstation_test_cfg()).unwrap();
+        let mut dst_dsp = crate::dsp_engine::BareMetalDspEngine::new_boot_demo();
+        let mut replay_out = alloc::string::String::new();
+        for line in cfg_script.lines() {
+            dst_router.exec_command_line(
+                line,
+                &mut dst_dsp,
+                None,
+                timing,
+                heap,
+                20_000,
+                &mut replay_out,
+            );
+        }
+        assert!(
+            !replay_out.contains("ERR "),
+            "unexpected replay error: {replay_out}"
+        );
+        assert_eq!(dst_dsp.bpm_tenths(), 1_425);
+        assert_eq!(dst_dsp.active_pattern(), 2);
+        assert!(!dst_router.receive_selected());
+        assert_eq!(dst_router.route_count(), 1);
+        let l1 = dst_dsp.lane_snapshot(1).unwrap();
+        assert_eq!(l1.machine_slug, "acid");
+        assert_eq!(l1.level_millis, 850);
+        assert_eq!(l1.pan_millis, -250);
+        assert_eq!(l1.delay_send_millis, 400);
+        assert_eq!(l1.fx_send_millis, 150);
+        assert!(!dst_dsp.lane_snapshot(3).unwrap().audible);
     }
 }
