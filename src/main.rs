@@ -501,12 +501,15 @@ pub mod snp_qemu_boot {
             }
 
             let timing = dsp.audio_timing(hda.xruns());
+            let local_word = dsp.local_word();
+            let publications = dsp.bus_publications();
             let heap_stats = QEMU_HEAP.stats();
             let mut tx_ctrl = [0u8; 1514];
             let mut tx_synth = [0u8; 1514];
             router.step(
-                dsp.local_word(),
-                dsp.bus_publications(),
+                &mut dsp,
+                local_word,
+                publications,
                 timing,
                 heap_stats,
                 now_us,
@@ -551,6 +554,7 @@ pub mod snp_qemu_boot {
             const TARGET_FRAMES: u64 = if SOAK { 1_440_000 } else { 12_000 };
             const TIMEOUT_US: u64 = if SOAK { 45_000_000 } else { 15_000_000 };
             let finished_lab = !continuous_soak
+                && !router.has_active_tcp()
                 && m.bbl1_tx >= 2
                 && m.bbl1_rx_accepted >= 1
                 && m.bbc1_tx >= 1
@@ -562,7 +566,7 @@ pub mod snp_qemu_boot {
             if finished_lab || (!continuous_soak && now_us >= TIMEOUT_US) {
                 let hs = QEMU_HEAP.stats();
                 sink.log(format_args!(
-                    "[LEV-EFI] SUMMARY ports={} frames={} non_silent={} peak={} xruns={} misses={} bbl1_tx={} bbl1_rx={} bbc1_tx={} xfab={} tcp={} heap_live={} heap_oom={} status={}",
+                    "[LEV-EFI] SUMMARY ports={} frames={} non_silent={} peak={} xruns={} misses={} bbl1_tx={} bbl1_rx={} bbc1_tx={} xfab={} tcp={} tcp_cmds={} bpm={}.{} pat={} lanes_mask={:#04x} routes={} heap_live={} heap_oom={} status={}",
                     router.active_port_count(),
                     dsp.rendered_frames(),
                     dsp.non_silent_frames(),
@@ -574,6 +578,12 @@ pub mod snp_qemu_boot {
                     m.bbc1_tx,
                     m.cross_fabric_relayed,
                     m.tcp_inspections,
+                    m.tcp_commands,
+                    dsp.bpm_tenths() / 10,
+                    dsp.bpm_tenths() % 10,
+                    dsp.active_pattern(),
+                    dsp.audible_mask(),
+                    router.route_count(),
                     hs.live_bytes,
                     hs.oom_failures,
                     if finished_lab { "IO_OK" } else { "TIMEOUT" }
@@ -1596,12 +1606,15 @@ pub mod hardware_boot {
             }
 
             let timing = dsp.audio_timing(hda.xruns());
+            let local_word = dsp.local_word();
+            let publications = dsp.bus_publications();
             let heap_stats = HW_HEAP.stats();
             let mut tx_ctrl = [0u8; 1514];
             let mut tx_synth = [0u8; 1514];
             router.step(
-                dsp.local_word(),
-                dsp.bus_publications(),
+                &mut dsp,
+                local_word,
+                publications,
                 timing,
                 heap_stats,
                 now_us,
