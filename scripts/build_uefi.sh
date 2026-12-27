@@ -18,6 +18,11 @@ case "$mode" in
     tag_text="ARRNET-DIAG-1"
     features=()
     ;;
+  soak-qemu)
+    name="leviathan-router-soak"
+    tag_text="ARRNET-DIAG-1"
+    features=(--features soak-qemu)
+    ;;
   live-qemu)
     name="leviathan-router-live"
     tag_text="LEVIATHAN-LIVE-1"
@@ -29,7 +34,7 @@ case "$mode" in
     features=(--no-default-features --features hardware)
     ;;
   *)
-    echo "Usage: $0 [snp-qemu|live-qemu|hardware]" >&2
+    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|hardware]" >&2
     exit 2
     ;;
 esac

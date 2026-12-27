@@ -2,15 +2,16 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn, missing_debug_implementations)]
 
-//! Freestanding `x86_64-unknown-uefi` bare-metal DSP + ByteBus LAN media-router
-//! uniting `JosiahAlanLee/arr_net` (`rnet-eth`, `rnet-core`, `rnet-efi`) and
-//! `JosiahAlanLee/Leviathan` (`leviathan-core`, `leviathan-dsp`) with a polled
-//! PCIe Intel High Definition Audio (`0403`) 48 kHz 16-bit stereo `BDL` driver.
+//! Freestanding `x86_64-unknown-uefi` dual-NIC bare-metal DSP + ByteBus LAN
+//! media-router v0.2 uniting `JosiahAlanLee/arr_net` (`ReclaimingArenaAllocator`,
+//! `MultiPortVtDTableStorage`, `MultiPortAmdViTableStorage`, `rnet-eth`,
+//! `rnet-core`) and `JosiahAlanLee/Leviathan` (`leviathan-core::bytebus_lan`,
+//! `leviathan-dsp::SynthRack`) with a polled PCIe Intel High Definition Audio
+//! (`0403`) 48 kHz 16-bit stereo `BDL` driver.
 
 extern crate alloc;
 
 pub mod dsp_engine;
 pub mod fpu;
 pub mod hda;
-pub mod iommu_multi;
 pub mod router;

@@ -11,7 +11,7 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
 use rnet_efi::acpi::{McfgRegion, PciBdf};
-use rnet_efi::dma::{DmaPerm, PAGE_SIZE};
+use rnet_efi::dma::{AuxDmaRegion, DmaPerm, AUX_DMA_IOVA_BASE, PAGE_SIZE};
 
 pub const PCI_CLASS_MULTIMEDIA: u8 = 0x04;
 pub const PCI_SUBCLASS_HDA: u8 = 0x03;
@@ -37,9 +37,8 @@ pub const HDA_FMT_48K_16BIT_STEREO: u16 = 0x0011;
 /// Non-zero Output Stream Tag (`1..=15`) binding the controller SD to the DAC.
 pub const HDA_OUTPUT_STREAM_TAG: u8 = 1;
 
-/// Non-identity base IOVA (`258 MiB`) mapped for the HDA DMA arena so it sits
-/// cleanly in `L2[130]` next to `rnet-efi`'s NIC bounce arena (`0x1000_0000`).
-pub const HDA_IOVA_BASE: u64 = 0x1020_0000;
+/// Audio DMA lives outside all four NIC windows.
+pub const HDA_IOVA_BASE: u64 = AUX_DMA_IOVA_BASE;
 /// Page 0: `CORB` (`0x000..0x400`) + `RIRB` (`0x800..0x1000`) (`ReadWrite`).
 /// Page 1: `BDL` (`16 × 16 B = 256 B`, `ReadOnly`!).
 /// Page 2: Cyclic 48 kHz stereo PCM ring (`4,096 B`, `ReadOnly`!).
@@ -115,6 +114,10 @@ impl HdaDmaLayout {
             phys_base,
             dma_base,
         })
+    }
+
+    pub const fn as_aux_dma_region(&self) -> Option<AuxDmaRegion> {
+        AuxDmaRegion::new(self.phys_base, self.dma_base, HDA_DMA_PAGES, 1)
     }
 
     /// Per-page IOMMU permission policy:
