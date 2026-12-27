@@ -926,7 +926,7 @@ impl DualFabricRouter {
             let remote = self.endpoint.remote_word(now_us);
             let _ = writeln!(
                 reply,
-                "LEVIATHAN-EFI v0.2 ports={} session={} up_ms={} bpm={}.{} pat={} playing={} fill={} lanes_mask={:#04x} routes={} tx_word={:?} rx_word={:?} bbl1_tx={} bbl1_rx={} bbc1_tx={} relayed={} xfab={} cb={:?} xruns={:?} p99={:?} heap_live={} heap_slab={} heap_free={} heap_oom={}",
+                "LEVIATHAN-EFI v0.2 ports={} session={} up_ms={} bpm={}.{} pat={} playing={} fill={} lanes_mask={:#04x} routes={} tx_word={:?} rx_word={:?} bbl1_tx={} bbl1_rx={} bbc1_tx={} relayed={} xfab={} cb={:?} xruns={:?} misses={:?} p99={:?} heap_live={} heap_slab={} heap_free={} heap_oom={}",
                 self.active_port_count(),
                 self.endpoint.session(),
                 now_us / 1_000,
@@ -946,6 +946,7 @@ impl DualFabricRouter {
                 self.metrics.cross_fabric_relayed,
                 audio_timing.callbacks,
                 audio_timing.xruns,
+                audio_timing.deadline_misses,
                 audio_timing.load_p99_permille,
                 heap_stats.live_bytes,
                 heap_stats.slab_cached_bytes,

@@ -95,6 +95,28 @@ The driver requests 64 frames every 1.33 ms and queues 16 periods, about 21.33 m
 
 The [driver](src/hda.rs) acknowledges codec responses with controller interrupts masked. Reading time for the network loop preserves the elapsed interval used to detect a full DMA ring wrap. Early health replies and non-silent WAV data alone can miss a buffer repeating while synthesis falls behind.
 
+### Play the guest with Symbios Canvas
+
+![Canvas with all eight mixer lanes](docs/canvas.png)
+
+Install `canvas` and `symbios-canvas` from the [Canvas fork](https://github.com/JosiahAlanLee/symbios-canvas) on your PATH. For live playback use a graphical Linux session, KVM, a PulseAudio or PipeWire-Pulse server and QEMU's `pa` audio module (provided here by `qemu-system-gui`). Turn down your playback level before starting. The guest starts playing at boot.
+
+```sh
+bash scripts/build_uefi.sh live-qemu
+python3 scripts/vm_media_router.py --accel kvm --canvas
+```
+
+The harness starts a private Canvas session and connects two virtual NICs over isolated socket pairs. It reads back the guest mixer and machine list over TCP 9480. Pick a lane and a machine, then press **Load machine** to swap engines. Pattern changes are immediate. The mixer, transport and fill controls send TCP commands. The ByteBus slider drives stream 3 on the synth port. Watch the guest readout for underruns and late callbacks. **End session** closes this guest and its board. Changes last for this session only.
+
+To check the controls without playing through the speakers, run a separate 30-second capture. Run one VM at a time because the harness reuses the test directory. Use a display or prefix the Python command with `xvfb-run -a`.
+
+```sh
+bash scripts/build_uefi.sh soak-qemu
+python3 scripts/vm_media_router.py --accel kvm --canvas-test
+```
+
+The test drives the rendered board with simulated clicks, a drag and state changes. It verifies guest replies, checks that muting all eight lanes silences the WAV and that audio returns, and saves `target/uefi/test/canvas.png`. The strict timing check still fails on any underrun or missed deadline. Use `--smoke` for a functional check only.
+
 ## Source map
 
 - [Firmware entry points](src/main.rs) run the QEMU and hardware loops.
