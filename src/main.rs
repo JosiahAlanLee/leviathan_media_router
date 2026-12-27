@@ -546,16 +546,20 @@ pub mod snp_qemu_boot {
 
             let m = router.metrics();
             let need_xfab = if synth_port_opt.is_some() { 1 } else { 0 };
+            // The bounded soak keeps the same DMA periods and final USB report.
+            const SOAK: bool = cfg!(feature = "soak-qemu");
+            const TARGET_FRAMES: u64 = if SOAK { 1_440_000 } else { 12_000 };
+            const TIMEOUT_US: u64 = if SOAK { 45_000_000 } else { 15_000_000 };
             let finished_lab = !continuous_soak
                 && m.bbl1_tx >= 2
                 && m.bbl1_rx_accepted >= 1
                 && m.bbc1_tx >= 1
                 && m.cross_fabric_relayed >= need_xfab
                 && m.tcp_inspections >= 1
-                && dsp.rendered_frames() >= 12_000
+                && dsp.rendered_frames() >= TARGET_FRAMES
                 && dsp.non_silent_frames() > 0;
 
-            if finished_lab || (!continuous_soak && now_us >= 15_000_000) {
+            if finished_lab || (!continuous_soak && now_us >= TIMEOUT_US) {
                 let hs = QEMU_HEAP.stats();
                 sink.log(format_args!(
                     "[LEV-EFI] SUMMARY ports={} frames={} non_silent={} peak={} xruns={} misses={} bbl1_tx={} bbl1_rx={} bbc1_tx={} xfab={} tcp={} heap_live={} heap_oom={} status={}",
@@ -1656,5 +1660,5 @@ pub mod hardware_boot {
 #[cfg(not(target_os = "uefi"))]
 fn main() {
     leviathan_efi::fpu::init_host_or_noop_mxcsr();
-    println!("Build for UEFI with: ./scripts/build_uefi.sh [snp-qemu|live-qemu|hardware]");
+    println!("Build for UEFI with: ./scripts/build_uefi.sh [snp-qemu|soak-qemu|live-qemu|hardware]");
 }

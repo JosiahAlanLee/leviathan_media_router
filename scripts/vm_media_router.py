@@ -28,6 +28,9 @@ import wave
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--smoke", action="store_true", help="Report timing failures but gate only on firmware I/O")
+parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg",
+                    help="Use software translation (default) or require Linux KVM with the host CPU")
+parser.add_argument("--soak", action="store_true", help="Use the 30-second soak-qemu image with ongoing traffic")
 args = parser.parse_args()
 
 if not __debug__:
@@ -54,8 +57,9 @@ SERIAL_LOG.write_bytes(b"")
 if WAV_OUT.exists():
     WAV_OUT.unlink()
 
+image = "leviathan-router-soak.img.gz" if args.soak else "leviathan-router-qemu.img.gz"
 with open(DISK_IMG, "wb") as out_img:
-    sp.run(["gzip", "-dc", "leviathan-router-qemu.img.gz"], stdout=out_img, check=True)
+    sp.run(["gzip", "-dc", image], stdout=out_img, check=True)
 sp.run(["cp", str(PREFIX / "share/OVMF/OVMF_VARS_4M.fd"), str(OVMF_VARS)], check=True)
 
 ctrl_host, ctrl_guest = socket.socketpair()
@@ -284,14 +288,36 @@ def run_dual_fabric_exchange() -> None:
     print(f"PASS ControlPort0 TCP :9480 telemetry: {status_line}", flush=True)
 
 
+def exercise_links() -> None:
+    # Keep both peers active for 28 seconds. Drain heartbeats as well as the
+    # relayed packets so socket backpressure cannot stall the guest.
+    start = time.monotonic()
+    for i in range(1, 281):
+        time.sleep(max(0, start + i / 10 - time.monotonic()))
+        word = i & 0xFF
+        synth_link.send_udp(9489, 9489, BBL1_WIRE.pack(b"BBL1", 1, word, 3, 777, i + 1, i + 4, 1000 + i * 100_000))
+        ctrl_link.send_udp(9488, 9489, BBL1_WIRE.pack(b"BBL1", 1, word, 2, 888, i + 1, i + 2, 2000 + i * 100_000))
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            proto, seg = synth_link.recv_next_ip()
+            if proto == 17 and seg[8:12] == b"BBL1":
+                _, valid, value, stream, *_ = BBL1_WIRE.unpack(seg[8:48])
+                if stream == 102:
+                    assert valid == 1 and value == (word ^ 0xFF), (i, value)
+                    break
+        else:
+            raise TimeoutError(f"Missing relay at update {i}")
+    print("PASS 280 additional cross-NIC inversions verified", flush=True)
+
+
 qemu_cmd = [
     str(PREFIX / "bin/qemu-system-x86_64"),
     "-L",
     str(PREFIX / "share/qemu"),
     "-machine",
-    "q35,accel=tcg",
+    f"q35,accel={args.accel}",
     "-cpu",
-    "max,vendor=AuthenticAMD",
+    "host" if args.accel == "kvm" else "max,vendor=AuthenticAMD",
     "-m",
     "256",
     "-nodefaults",
@@ -328,6 +354,7 @@ qemu_cmd = [
     "hda-output,audiodev=hda0",
 ]
 
+print(f"QEMU accelerator: {args.accel}", flush=True)
 with sp.Popen(qemu_cmd, pass_fds=(ctrl_guest.fileno(), synth_guest.fileno())) as proc:
     ctrl_guest.close()
     synth_guest.close()
@@ -343,6 +370,8 @@ with sp.Popen(qemu_cmd, pass_fds=(ctrl_guest.fileno(), synth_guest.fileno())) as
             raise TimeoutError("Timed out waiting for [LEV-EFI] NET READY")
 
         run_dual_fabric_exchange()
+        if args.soak:
+            exercise_links()
         assert proc.wait(timeout=20) == 0
     finally:
         if proc.poll() is None:
@@ -353,11 +382,25 @@ with sp.Popen(qemu_cmd, pass_fds=(ctrl_guest.fileno(), synth_guest.fileno())) as
 with wave.open(str(WAV_OUT), "rb") as wf:
     assert wf.getnchannels() == 2 and wf.getsampwidth() == 2 and wf.getframerate() == 48_000
     n_frames = wf.getnframes()
-    samples = struct.unpack(f"<{n_frames * 2}h", wf.readframes(n_frames))
+    pcm = wf.readframes(n_frames)
+    samples = struct.unpack(f"<{n_frames * 2}h", pcm)
     rms = math.sqrt(sum(s * s for s in samples) / max(1, len(samples)))
     peak = max((abs(s) for s in samples), default=0)
-    assert n_frames >= 8_000 and rms > 50.0 and peak > 500
+    assert n_frames >= (1_392_000 if args.soak else 8_000) and rms > 50.0 and peak > 500
     print(f"PASS 48 kHz stereo HDA WAV capture frames={n_frames} rms={rms:.1f} peak={peak}")
+
+# Exact matches one DMA ring apart suggest stale data. Report separately
+# from the timing gate since intentionally periodic sounds can match too.
+period_bytes = 64 * 4
+ring_bytes = period_bytes * 16
+checked = repeats = 0
+for pos in range(0, len(pcm) - ring_bytes - period_bytes + 1, period_bytes):
+    block = pcm[pos:pos + period_bytes]
+    if any(block):
+        checked += 1
+        other = pos + ring_bytes
+        repeats += block == pcm[other:other + period_bytes]
+print(f"Nonzero periods repeated one DMA ring later: {repeats}/{checked}")
 
 usb_log = (
     sp.check_output([str(PREFIX / "bin/mtype"), "-i", f"{DISK_IMG}@@1048576", "::/LEV0001.TXT"])
@@ -365,7 +408,11 @@ usb_log = (
     .replace("\r", "")
 )
 assert "BBL1 RX word=0xa5" in usb_log
-assert "ports=2" in usb_log and "xfab=1" in usb_log and "heap_oom=0" in usb_log and "status=IO_OK" in usb_log
+expected = 281 if args.soak else 1
+assert f"bbl1_rx={expected} " in usb_log and f"xfab={expected} " in usb_log, usb_log
+assert "heap_oom=0 " in usb_log and "status=IO_OK" in usb_log, usb_log
+frames = re.search(r"SUMMARY ports=2 frames=(\d+)", usb_log)
+assert frames and int(frames.group(1)) >= (1_440_000 if args.soak else 12_000), usb_log
 print("PASS LEV0001.TXT persisted dual-NIC + ReclaimingArenaAllocator summary on virtual USB")
 
 # The first health reply can arrive only a few callbacks into the run.

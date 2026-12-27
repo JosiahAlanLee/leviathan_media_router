@@ -4,7 +4,7 @@ A bootable Rust instrument that plays a tracker pattern and responds to control 
 
 [Leviathan](https://github.com/JosiahAlanLee/Leviathan) supplies the tracker, synthesizers and [ByteBus LAN protocol](https://github.com/JosiahAlanLee/Leviathan/blob/main/docs/BYTEBUS_LAN.md). [Arr-net](https://github.com/JosiahAlanLee/arr_net) supplies the network stack, Ethernet framing and firmware support. This repository connects them to an Intel HD Audio output driver.
 
-**Experimental.** The QEMU prototype exchanges control packets and produces stereo sound. Software emulation has repeated audio buffers and missed deadlines. Real hardware remains untested.
+**Experimental.** The QEMU prototype exchanges control packets and produces stereo sound. On the test host, KVM passed the 30-second timing check. Software emulation repeated audio buffers and missed deadlines. Real hardware remains untested.
 
 ## What plays
 
@@ -21,19 +21,15 @@ Only control state travels over the network. The endpoint sends at most 25 updat
 
 ## Reproduce the prototype
 
-Keep the v0.2 router, Arr-net with the multi-device changes, and [Leviathan #373](https://github.com/JosiahAlanLee/Leviathan/pull/373) in sibling directories named `leviathan_media_router`, `arr_net` and `Leviathan`. The review bundle includes both patches. Run the following in its extracted directory if starting from the upstream base revisions.
+Start in a checkout of this v0.2 router. Clone the tested revisions of [Arr-net #5](https://github.com/JosiahAlanLee/arr_net/pull/5) and [Leviathan #373](https://github.com/JosiahAlanLee/Leviathan/pull/373) as sibling directories. If you already have working copies, use a fresh parent directory for this test.
 
 ```sh
-git clone https://github.com/JosiahAlanLee/arr_net.git arr_net
-git -C arr_net switch --detach afd40657b83d8c2c88bcb7ab232e93c7d953ecae
-git -C arr_net apply ../arr-net-v02.patch
-git clone https://github.com/JosiahAlanLee/Leviathan.git Leviathan
-git -C Leviathan fetch origin refs/pull/373/head
-git -C Leviathan switch --detach b26c4befbd5da2e7d526f6486b375168b19fc679
-git clone https://github.com/JosiahAlanLee/leviathan_media_router.git
-git -C leviathan_media_router switch --detach c9124c7cfb7f9040c7c6ec17e4a81e77c95d69d1
-git -C leviathan_media_router apply ../router-v02.patch
-cd leviathan_media_router
+git clone https://github.com/JosiahAlanLee/arr_net.git ../arr_net
+git -C ../arr_net fetch origin refs/pull/5/head
+git -C ../arr_net switch --detach d9786575f7cb9b170c3500f8a0d2ca97106fb849
+git clone https://github.com/JosiahAlanLee/Leviathan.git ../Leviathan
+git -C ../Leviathan fetch origin refs/pull/373/head
+git -C ../Leviathan switch --detach b26c4befbd5da2e7d526f6486b375168b19fc679
 ```
 
 ### Check the instrument on the host
@@ -66,15 +62,21 @@ The [harness](scripts/vm_media_router.py) boots a copy of the virtual USB disk, 
 | `router-serial.log` | Boot milestones and final counters |
 | `router.img` | Virtual USB disk containing `LEV0001.TXT` |
 
-### Check timing separately
+### Check timing
+
+The default accelerator is TCG (software emulation). Use `--accel kvm` on a Linux host with access to `/dev/kvm`. This requires hardware virtualization and fails if KVM is unavailable. Each invocation starts a fresh guest and replaces the previous capture. Omit `--smoke` to fail on any underrun or missed deadline in the final USB log.
 
 ```sh
-python3 scripts/vm_media_router.py
+python3 scripts/vm_media_router.py --accel kvm
+bash scripts/build_uefi.sh soak-qemu
+python3 scripts/vm_media_router.py --accel kvm --soak
 ```
 
-This boots a fresh VM and exits unsuccessfully if the final log records any underruns or missed render deadlines. The explicit `--smoke` option still reports those failures but checks only I/O for its exit status. Each invocation replaces the previous capture.
+The short test renders about 0.25 seconds. The longer image renders 1,440,000 frames at 48 kHz. After the initial exchange, the harness sends 280 changing words to each port at 10 Hz over 28 seconds. It verifies each inverted relay on the synth port and checks the final counts of accepted words and cross-port relays. WAV capture can be a little shorter than the render because the VM shuts down with audio still queued.
 
-In the v0.2 QEMU TCG tests, all three boots exchanged packets and rendered 12,288 non-silent frames. Each recorded **24 underruns and 192 missed deadlines**. The driver requests 64 frames every 1.33 ms and queues 16 periods, about 21.33 ms of buffer capacity. Those figures describe the render schedule. End-to-end latency remains unmeasured.
+On a Ryzen 5 5600X with QEMU 6.2 and emulated Intel HDA, short TCG runs reported 23–24 underruns and 192 missed deadlines per boot. KVM recorded zero of either in the short and 30-second tests. The harness also counts nonzero 64-frame blocks repeated exactly 1,024 frames later. One TCG capture repeated 1,692 of 1,867 blocks. The first KVM soak repeated 0 of 22,427. This diagnostic is separate from the timing gate because a periodic signal can legitimately repeat.
+
+The driver requests 64 frames every 1.33 ms and queues 16 periods, about 21.33 ms of buffer capacity. End-to-end latency remains unmeasured.
 
 The [driver](src/hda.rs) acknowledges codec responses with controller interrupts masked. Reading time for the network loop preserves the elapsed interval used to detect a full DMA ring wrap. Early health replies and non-silent WAV data alone can miss a buffer repeating while synthesis falls behind.
 
