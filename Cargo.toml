@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: BSD-3-Clause
 [package]
 name = "leviathan-efi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "BSD-3-Clause"
 publish = false
-description = "Freestanding x86_64-unknown-uefi bare-metal DSP media-router linking arr_net, leviathan-core::bytebus_lan, leviathan-dsp, and a polled PCIe Intel HDA 48 kHz BDL driver"
+description = "Freestanding x86_64-unknown-uefi dual-NIC DSP media-router linking arr_net (ReclaimingArenaAllocator + per-BDF multi-port IOMMU), leviathan-core::bytebus_lan, leviathan-dsp, and a polled PCIe Intel HDA 48 kHz BDL driver"
 
 [features]
 default = ["snp-qemu"]
-# Rootless QEMU 6.2+ OVMF harness: UEFI SimpleNetworkProtocol (virtio-net-pci socketpair)
-# paired with direct PCIe MMIO Intel HDA (-device intel-hda -device hda-output -> 48 kHz WAV).
+# Rootless QEMU 6.2+ OVMF harness: 1 or 2 UEFI SimpleNetworkProtocol NICs (dual virtio-net-pci
+# socketpairs for Control Plane Port 0 + Synth Fabric Port 1) + PCIe MMIO Intel HDA 48 kHz WAV.
 snp-qemu = []
-# Post-ExitBootServices bare-metal mode: dual-BDF Intel VT-d / AMD-Vi IOMMU isolation,
-# Intel I225/I226 or Realtek RTL8125/8126 Queue-0 PMD, PCIe Intel HDA 0403, and GOP HUD.
+# Post-ExitBootServices bare-metal mode: ReclaimingArenaAllocator, per-BDF MultiPortVtDTableStorage /
+# MultiPortAmdViTableStorage across 1-2 physical 2.5GbE/10GbE NICs + Read-Only HDA BDL/PCM, and GOP HUD.
 hardware = []
 # Allows host Linux `cargo test --features host-check` to type-check UEFI boot paths and run unit tests.
 host-check = []

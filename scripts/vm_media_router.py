@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-"""Rootless QEMU OVMF + socketpair + Intel HDA 48 kHz WAV verification harness.
+"""Rootless QEMU OVMF dual-NIC socketpair + Intel HDA 48 kHz WAV harness (v0.2).
 
-Modeled on JosiahAlanLee/arr_net/scripts/uefi/vm-stack.py:
-- No sudo, TAP device, host UDP ports, or network uplink required.
-- Connects OVMF UEFI SimpleNetworkProtocol (`virtio-net-pci`) over a private
-  Unix `socketpair()` (`192.168.77.1:9488` <-> `192.168.77.2:9489`).
-- Attaches `-device intel-hda -device hda-output` backed by QEMU's headless WAV
-  writer (`target/uefi/test/leviathan-out.wav`).
-- Verifies:
-  1. RFC 826 ARP resolution (`192.168.77.2 -> 52:54:00:12:34:56`).
-  2. Live outbound 40-byte `BBL1` state datagram from `leviathan-efi` (`stream=1`).
-  3. Live inbound 40-byte `BBL1` state injection (`word=0xA5`, `stream=3`) modulating
-     `SynthRack` Lane 1 (`ByteBusR2r`).
-  4. Solicited 40-byte `BBQ1` health probe -> 64-byte `BBC1` management reply
-     reporting `kind=1`, `receive_selected=True`, `remote_valid=True`,
-     `received >= 1`, `callbacks > 0`, and valid remote state. Timing is checked at exit.
-  5. Captured 48,000 Hz 16-bit stereo WAV output with non-zero synthesized RMS
-     energy plus persisted `LEV0001.TXT` boot log on the virtual FAT32 USB stick.
+Attaches TWO isolated `virtio-net-pci` interfaces over private Unix `socketpair()`s
+plus `-device intel-hda -device hda-output` WAV capture:
+- Port 0 (Control Plane `192.168.77.1:9488 <-> 192.168.77.2:9489`, MAC `52:54:00:12:34:56`):
+  handles `BBQ1` -> `BBC1` management health, cross-fabric Studio route ingress,
+  and `TCP :9480` live `ReclaimingArenaAllocator` heap inspection.
+- Port 1 (Synth Fabric `192.168.78.1:9489 <-> 192.168.78.2:9489`, MAC `52:54:00:12:34:57`):
+  dedicated `stealth = true` real-time instrument link receiving `leviathan-efi`
+  25 Hz `BBL1` heartbeats, feeding `word = 0xA5` (`stream = 3`) into `SynthRack`,
+  and receiving cross-NIC relayed `BBL1` datagrams (`stream = 2 -> Invert -> stream = 102`).
 """
 
 from __future__ import annotations
@@ -65,15 +58,20 @@ with open(DISK_IMG, "wb") as out_img:
     sp.run(["gzip", "-dc", "leviathan-router-qemu.img.gz"], stdout=out_img, check=True)
 sp.run(["cp", str(PREFIX / "share/OVMF/OVMF_VARS_4M.fd"), str(OVMF_VARS)], check=True)
 
-host_sock, guest_sock = socket.socketpair()
-host_sock.settimeout(5.0)
+ctrl_host, ctrl_guest = socket.socketpair()
+synth_host, synth_guest = socket.socketpair()
+ctrl_host.settimeout(5.0)
+synth_host.settimeout(5.0)
 
-HOST_MAC = bytes.fromhex("020000000001")
-VM_MAC = bytes.fromhex("525400123456")
-HOST_IP = socket.inet_aton("192.168.77.1")
-VM_IP = socket.inet_aton("192.168.77.2")
-HOST_PORT = 9488
-VM_PORT = 9489
+CTRL_HOST_MAC = bytes.fromhex("020000000001")
+CTRL_VM_MAC = bytes.fromhex("525400123456")
+CTRL_HOST_IP = socket.inet_aton("192.168.77.1")
+CTRL_VM_IP = socket.inet_aton("192.168.77.2")
+
+SYNTH_HOST_MAC = bytes.fromhex("020000000002")
+SYNTH_VM_MAC = bytes.fromhex("525400123457")
+SYNTH_HOST_IP = socket.inet_aton("192.168.78.1")
+SYNTH_VM_IP = socket.inet_aton("192.168.78.2")
 
 
 def rfc1071_checksum(data: bytes) -> bytes:
@@ -85,139 +83,205 @@ def rfc1071_checksum(data: bytes) -> bytes:
     return struct.pack("!H", 0xFFFF - total)
 
 
-def send_eth(frame: bytes) -> None:
+def send_eth(sock: socket.socket, frame: bytes) -> None:
     padded = frame.ljust(60, b"\x00")
-    host_sock.sendall(struct.pack("!I", len(padded)) + padded)
+    sock.sendall(struct.pack("!I", len(padded)) + padded)
 
 
-def read_exact(n: int) -> bytes:
+def read_exact(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
     while len(buf) < n:
-        chunk = host_sock.recv(n - len(buf))
+        chunk = sock.recv(n - len(buf))
         if not chunk:
             raise EOFError("QEMU socketpair closed early")
         buf.extend(chunk)
     return bytes(buf)
 
 
-def recv_eth_frame() -> bytes:
-    (length,) = struct.unpack("!I", read_exact(4))
+def recv_eth_frame(sock: socket.socket) -> bytes:
+    (length,) = struct.unpack("!I", read_exact(sock, 4))
     assert 14 <= length <= 65536
-    return read_exact(length)
+    return read_exact(sock, length)
 
 
-def send_udp(src_port: int, dst_port: int, payload: bytes) -> None:
-    udp_len = 8 + len(payload)
-    udp_hdr = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
-    pseudo = HOST_IP + VM_IP + struct.pack("!BBH", 0, 17, udp_len)
-    udp_csum = rfc1071_checksum(pseudo + udp_hdr + payload)
-    if udp_csum == b"\x00\x00":
-        udp_csum = b"\xff\xff"
-    udp_seg = udp_hdr[:6] + udp_csum + payload
+class LinkPeer:
+    def __init__(
+        self,
+        name: str,
+        sock: socket.socket,
+        host_mac: bytes,
+        vm_mac: bytes,
+        host_ip: bytes,
+        vm_ip: bytes,
+    ) -> None:
+        self.name = name
+        self.sock = sock
+        self.host_mac = host_mac
+        self.vm_mac = vm_mac
+        self.host_ip = host_ip
+        self.vm_ip = vm_ip
 
-    ip_len = 20 + len(udp_seg)
-    ip_hdr = struct.pack("!BBHHHBBH", 0x45, 0, ip_len, 1, 0, 64, 17, 0) + HOST_IP + VM_IP
-    ip_csum = rfc1071_checksum(ip_hdr)
-    ip_pkt = ip_hdr[:10] + ip_csum + ip_hdr[12:] + udp_seg
-    send_eth(VM_MAC + HOST_MAC + b"\x08\x00" + ip_pkt)
+    def send_arp_probe(self) -> None:
+        req = (
+            struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1)
+            + self.host_mac
+            + self.host_ip
+            + bytes(6)
+            + self.vm_ip
+        )
+        send_eth(self.sock, b"\xff" * 6 + self.host_mac + b"\x08\x06" + req)
+
+    def send_udp(self, src_port: int, dst_port: int, payload: bytes) -> None:
+        udp_len = 8 + len(payload)
+        udp_hdr = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
+        pseudo = self.host_ip + self.vm_ip + struct.pack("!BBH", 0, 17, udp_len)
+        csum = rfc1071_checksum(pseudo + udp_hdr + payload)
+        if csum == b"\x00\x00":
+            csum = b"\xff\xff"
+        seg = udp_hdr[:6] + csum + payload
+        self.send_ip(17, seg)
+
+    def send_tcp(self, src_port: int, dst_port: int, seq: int, ack: int, flags: int, body: bytes = b"") -> None:
+        raw = struct.pack("!HHIIBBHHH", src_port, dst_port, seq, ack, 0x50, flags, 8192, 0, 0) + body
+        pseudo = self.host_ip + self.vm_ip + struct.pack("!BBH", 0, 6, len(raw))
+        csum = rfc1071_checksum(pseudo + raw)
+        seg = raw[:16] + csum + raw[18:]
+        self.send_ip(6, seg)
+
+    def send_ip(self, proto: int, seg: bytes) -> None:
+        ip_len = 20 + len(seg)
+        hdr = struct.pack("!BBHHHBBH", 0x45, 0, ip_len, 1, 0, 64, proto, 0) + self.host_ip + self.vm_ip
+        pkt = hdr[:10] + rfc1071_checksum(hdr) + hdr[12:] + seg
+        send_eth(self.sock, self.vm_mac + self.host_mac + b"\x08\x00" + pkt)
+
+    def recv_next_ip(self) -> tuple[int, bytes]:
+        while True:
+            frame = recv_eth_frame(self.sock)
+            etype = struct.unpack("!H", frame[12:14])[0]
+            if etype == 0x0806:
+                arp = frame[14:42]
+                op = struct.unpack("!H", arp[6:8])[0]
+                if op == 1 and arp[24:28] == self.host_ip:
+                    rep = (
+                        struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2)
+                        + self.host_mac
+                        + self.host_ip
+                        + self.vm_mac
+                        + self.vm_ip
+                    )
+                    send_eth(self.sock, self.vm_mac + self.host_mac + b"\x08\x06" + rep)
+                elif op == 2:
+                    assert arp[8:18] == self.vm_mac + self.vm_ip
+                    print(f"PASS ARP {self.name}", flush=True)
+                continue
+            if etype == 0x0800 and frame[:12] == self.host_mac + self.vm_mac:
+                ip = frame[14:]
+                ihl = (ip[0] & 0x0F) * 4
+                tlen = struct.unpack("!H", ip[2:4])[0]
+                assert ip[12:20] == self.vm_ip + self.host_ip, self.name
+                if self.name == "SynthPort1":
+                    assert ip[9] != 6, "unexpected TCP on synth NIC"
+                    assert ip[ihl+8:ihl+12] != b"BBC1", "unexpected health reply on synth NIC"
+                return ip[9], ip[ihl:tlen]
 
 
-def answer_arp_or_extract_udp(frame: bytes) -> bytes | None:
-    ethertype = struct.unpack("!H", frame[12:14])[0]
-    if ethertype == 0x0806:
-        arp = frame[14:42]
-        op = struct.unpack("!H", arp[6:8])[0]
-        target_ip = arp[24:28]
-        if op == 1 and target_ip == HOST_IP:
-            reply = (
-                struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2)
-                + HOST_MAC
-                + HOST_IP
-                + VM_MAC
-                + VM_IP
-            )
-            send_eth(VM_MAC + HOST_MAC + b"\x08\x06" + reply)
-        return None
-    if ethertype == 0x0800 and frame[:12] == HOST_MAC + VM_MAC:
-        ip = frame[14:]
-        ihl = (ip[0] & 0x0F) * 4
-        total_len = struct.unpack("!H", ip[2:4])[0]
-        if ip[9] != 17:
-            return None
-        udp = ip[ihl:total_len]
-        src_p, dst_p, ulen = struct.unpack("!HHH", udp[:6])
-        if src_p == VM_PORT and dst_p == HOST_PORT:
-            return udp[8:ulen]
-    return None
+ctrl_link = LinkPeer("ControlPort0", ctrl_host, CTRL_HOST_MAC, CTRL_VM_MAC, CTRL_HOST_IP, CTRL_VM_IP)
+synth_link = LinkPeer("SynthPort1", synth_host, SYNTH_HOST_MAC, SYNTH_VM_MAC, SYNTH_HOST_IP, SYNTH_VM_IP)
 
 
-def run_protocol_exchange() -> None:
-    # 1. Explicit ARP probe
-    arp_req = (
-        struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1)
-        + HOST_MAC
-        + HOST_IP
-        + bytes(6)
-        + VM_IP
-    )
-    send_eth(b"\xff" * 6 + HOST_MAC + b"\x08\x06" + arp_req)
+def run_dual_fabric_exchange() -> None:
+    ctrl_link.send_arp_probe()
+    synth_link.send_arp_probe()
 
+    # 1. Receive live 25 Hz BBL1 state heartbeat from SynthPort1 (192.168.78.2:9489 -> 192.168.78.1:9489)
     vm_session = None
-    got_bbc1 = False
     deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline and vm_session is None:
+        proto, seg = synth_link.recv_next_ip()
+        if proto == 17:
+            sp_port, dp_port, ulen = struct.unpack("!HHH", seg[:6])
+            body = seg[8:ulen]
+            if sp_port == 9489 and dp_port == 9489 and len(body) == 40 and body[:4] == b"BBL1":
+                _, valid, word, stream, session, seq, _, _ = BBL1_WIRE.unpack(body)
+                assert valid == 1 and stream == 1 and session >= 1 and seq >= 1
+                vm_session = session
+                print(f"PASS SynthPort1 BBL1 TX session={session} seq={seq} word=0x{word:02x}", flush=True)
+    assert vm_session is not None, "Missing BBL1 heartbeat on SynthPort1"
 
-    while time.monotonic() < deadline:
-        frame = recv_eth_frame()
-        if frame[12:14] == b"\x08\x06" and frame[20:22] == b"\x00\x02":
-            assert frame[22:32] == VM_MAC + VM_IP
-            print("PASS ARP 192.168.77.2 -> 52:54:00:12:34:56", flush=True)
-            continue
+    # Probe the wrong port before the state exchange. The control peer must
+    # still receive its own health reply within the 1 Hz rate limit.
+    synth_link.send_udp(9489, 9489, struct.pack("<4sBBHQ24s", b"BBQ1", 0, 0, 1, vm_session, bytes(24)))
+    synth_link.send_tcp(42001, 9480, 500, 0, 0x02)
 
-        payload = answer_arp_or_extract_udp(frame)
-        if payload is None:
-            continue
+    # 2. Inject remote BBL1 synthesis word (0xA5, stream=3) on SynthPort1
+    synth_link.send_udp(9489, 9489, BBL1_WIRE.pack(b"BBL1", 1, 0xA5, 3, 777, 1, 4, 1000))
 
-        if len(payload) == 40 and payload[:4] == b"BBL1" and vm_session is None:
-            magic, valid, word, stream, session, seq, pubs, micros = BBL1_WIRE.unpack(payload)
-            assert magic == b"BBL1" and valid == 1 and stream == 1 and session >= 1 and seq >= 1
-            vm_session = session
-            print(
-                f"PASS BBL1 TX from VM session={session} seq={seq} word=0x{word:02x} pubs={pubs} us={micros}",
-                flush=True,
-            )
-            # Inject remote BBL1 state (word=0xA5 on RX stream 3) + solicited BBQ1 probe!
-            inbound_bbl1 = BBL1_WIRE.pack(b"BBL1", 1, 0xA5, 3, 777, 1, 4, 1000)
-            bbq1_probe = struct.pack("<4sBBHQ24s", b"BBQ1", 0, 0, 1, vm_session, bytes(24))
-            send_udp(HOST_PORT, VM_PORT, inbound_bbl1)
-            send_udp(HOST_PORT, VM_PORT, bbq1_probe)
+    # 3. Inject cross-fabric Studio route frame (word=0x0F, stream=2) on ControlPort0 (:9488 -> :9489)
+    #    and verify inverted frame (word=0xF0, stream=102) emerges on SynthPort1!
+    ctrl_link.send_udp(9488, 9489, BBL1_WIRE.pack(b"BBL1", 1, 0x0F, 2, 888, 1, 2, 2000))
+    got_xfab = False
+    while time.monotonic() < deadline and not got_xfab:
+        proto, seg = synth_link.recv_next_ip()
+        if proto == 17:
+            _, _, ulen = struct.unpack("!HHH", seg[:6])
+            body = seg[8:ulen]
+            if len(body) == 40 and body[:4] == b"BBL1":
+                _, valid, word, stream, _, _, _, _ = BBL1_WIRE.unpack(body)
+                if stream == 102:
+                    assert valid == 1 and word == 0xF0, f"expected inverted 0xF0, got {word:#x}"
+                    print("PASS Cross-NIC Studio relay ControlPort0 -> Invert -> SynthPort1 (0x0F -> 0xF0)", flush=True)
+                    got_xfab = True
+    assert got_xfab, "Did not observe cross-fabric relayed BBL1 on SynthPort1"
 
-        elif len(payload) == 64 and payload[:4] == b"BBC1":
-            (
-                magic,
-                kind,
-                flags,
-                stream,
-                session,
-                hseq,
-                micros,
-                received,
-                callbacks,
-                misses,
-                xruns,
-                load_p99,
-            ) = BBC1_WIRE.unpack(payload)
-            assert magic == b"BBC1" and kind == 1 and stream == 1 and session == vm_session
-            assert (flags & 0x03) == 0x03, f"expected receive_selected|remote_valid, got {flags:#x}"
-            assert received >= 1 and callbacks > 0
-            print(
-                f"PASS BBC1 health reply seq={hseq} received={received} callbacks={callbacks} misses={misses} xruns={xruns} p99={load_p99}‰",
-                flush=True,
-            )
-            got_bbc1 = True
+    # 4. Solicit BBC1 management health on ControlPort0 via BBQ1 probe
+    ctrl_link.send_udp(9488, 9489, struct.pack("<4sBBHQ24s", b"BBQ1", 0, 0, 1, vm_session, bytes(24)))
+    got_bbc1 = False
+    while time.monotonic() < deadline and not got_bbc1:
+        proto, seg = ctrl_link.recv_next_ip()
+        if proto == 17:
+            _, _, ulen = struct.unpack("!HHH", seg[:6])
+            body = seg[8:ulen]
+            if len(body) == 64 and body[:4] == b"BBC1":
+                (_, kind, flags, stream, session, _, _, received, callbacks, _, xruns, p99) = BBC1_WIRE.unpack(body)
+                assert kind == 1 and stream == 1 and session == vm_session and (flags & 0x03) == 0x03
+                assert received >= 1 and callbacks > 0
+                print(
+                    f"PASS ControlPort0 BBC1 health reply received={received} callbacks={callbacks} xruns={xruns} p99={p99}‰",
+                    flush=True,
+                )
+                got_bbc1 = True
+    assert got_bbc1, "Missing BBC1 health reply on ControlPort0"
+
+    # 5. Query TCP :9480 on ControlPort0 to verify live ReclaimingArenaAllocator soak stats
+    cli_seq = 500
+    ctrl_link.send_tcp(42000, 9480, cli_seq, 0, 0x02)  # SYN
+    while True:
+        proto, seg = ctrl_link.recv_next_ip()
+        if proto == 6 and (seg[13] & 0x12) == 0x12:
+            srv_seq, ack = struct.unpack("!II", seg[4:12])
+            assert ack == cli_seq + 1
             break
-
-    assert vm_session is not None, "Never received BBL1 state packet from VM"
-    assert got_bbc1, "Never received BBC1 health reply from VM"
+    cli_seq += 1
+    srv_next = (srv_seq + 1) & 0xFFFFFFFF
+    ctrl_link.send_tcp(42000, 9480, cli_seq, srv_next, 0x18, b"STATUS\n")  # PSH|ACK
+    status_line = ""
+    while time.monotonic() < deadline:
+        proto, seg = ctrl_link.recv_next_ip()
+        if proto == 6:
+            doff = (seg[12] >> 4) * 4
+            payload = seg[doff:]
+            if payload:
+                status_line = payload.decode("utf-8", errors="replace").strip()
+                ctrl_link.send_tcp(
+                    42000,
+                    9480,
+                    cli_seq + 7,
+                    (srv_next + len(payload)) & 0xFFFFFFFF,
+                    0x11,  # FIN|ACK
+                )
+                break
+    assert "LEVIATHAN-EFI v0.2 ports=2" in status_line and "heap_oom=0" in status_line, status_line
+    print(f"PASS ControlPort0 TCP :9480 telemetry: {status_line}", flush=True)
 
 
 qemu_cmd = [
@@ -249,9 +313,13 @@ qemu_cmd = [
     "-device",
     "usb-storage,bus=xhci.0,drive=stick,bootindex=1",
     "-netdev",
-    f"socket,id=wire,fd={guest_sock.fileno()}",
+    f"socket,id=ctrl0,fd={ctrl_guest.fileno()}",
     "-device",
-    "virtio-net-pci,netdev=wire,mac=52:54:00:12:34:56,romfile=",
+    "virtio-net-pci,netdev=ctrl0,mac=52:54:00:12:34:56,romfile=",
+    "-netdev",
+    f"socket,id=synth1,fd={synth_guest.fileno()}",
+    "-device",
+    "virtio-net-pci,netdev=synth1,mac=52:54:00:12:34:57,romfile=",
     "-audiodev",
     f"wav,id=hda0,out.frequency=48000,path={WAV_OUT}",
     "-device",
@@ -260,8 +328,9 @@ qemu_cmd = [
     "hda-output,audiodev=hda0",
 ]
 
-with sp.Popen(qemu_cmd, pass_fds=(guest_sock.fileno(),)) as proc:
-    guest_sock.close()
+with sp.Popen(qemu_cmd, pass_fds=(ctrl_guest.fileno(), synth_guest.fileno())) as proc:
+    ctrl_guest.close()
+    synth_guest.close()
     try:
         for _ in range(1000):
             log_bytes = SERIAL_LOG.read_bytes()
@@ -273,7 +342,7 @@ with sp.Popen(qemu_cmd, pass_fds=(guest_sock.fileno(),)) as proc:
         else:
             raise TimeoutError("Timed out waiting for [LEV-EFI] NET READY")
 
-        run_protocol_exchange()
+        run_dual_fabric_exchange()
         assert proc.wait(timeout=20) == 0
     finally:
         if proc.poll() is None:
@@ -282,17 +351,12 @@ with sp.Popen(qemu_cmd, pass_fds=(guest_sock.fileno(),)) as proc:
         print(SERIAL_LOG.read_text(errors="replace")[-1200:])
 
 with wave.open(str(WAV_OUT), "rb") as wf:
-    assert wf.getnchannels() == 2, f"expected stereo WAV, got {wf.getnchannels()}"
-    assert wf.getsampwidth() == 2, f"expected 16-bit WAV, got {wf.getsampwidth() * 8}-bit"
-    assert wf.getframerate() == 48_000, f"expected 48 kHz WAV, got {wf.getframerate()}"
+    assert wf.getnchannels() == 2 and wf.getsampwidth() == 2 and wf.getframerate() == 48_000
     n_frames = wf.getnframes()
-    pcm_raw = wf.readframes(n_frames)
-    samples = struct.unpack(f"<{n_frames * 2}h", pcm_raw)
+    samples = struct.unpack(f"<{n_frames * 2}h", wf.readframes(n_frames))
     rms = math.sqrt(sum(s * s for s in samples) / max(1, len(samples)))
     peak = max((abs(s) for s in samples), default=0)
-    assert n_frames >= 8_000 and rms > 50.0 and peak > 500, (
-        f"Unexpected silent/short WAV: frames={n_frames}, rms={rms:.1f}, peak={peak}"
-    )
+    assert n_frames >= 8_000 and rms > 50.0 and peak > 500
     print(f"PASS 48 kHz stereo HDA WAV capture frames={n_frames} rms={rms:.1f} peak={peak}")
 
 usb_log = (
@@ -300,8 +364,9 @@ usb_log = (
     .decode()
     .replace("\r", "")
 )
-assert "status=IO_OK" in usb_log and "[LEV-EFI] BBL1 RX word=0xa5" in usb_log
-print("PASS LEV0001.TXT persisted on virtual FAT32 USB volume")
+assert "BBL1 RX word=0xa5" in usb_log
+assert "ports=2" in usb_log and "xfab=1" in usb_log and "heap_oom=0" in usb_log and "status=IO_OK" in usb_log
+print("PASS LEV0001.TXT persisted dual-NIC + ReclaimingArenaAllocator summary on virtual USB")
 
 # The first health reply can arrive only a few callbacks into the run.
 # Use cumulative counters persisted after the final poll.

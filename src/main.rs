@@ -3,19 +3,22 @@
 #![cfg_attr(target_os = "uefi", no_main)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! Bootable `/EFI/BOOT/BOOTX64.EFI` bare-metal DSP + ByteBus LAN media-router.
+//! Bootable `/EFI/BOOT/BOOTX64.EFI` dual-NIC bare-metal DSP + ByteBus LAN
+//! media-router v0.2.
 //!
-//! Two compile-time profiles:
-//! 1. Default (`--features snp-qemu`): rootless QEMU `6.2+` OVMF lab harness
-//!    pairing UEFI `SimpleNetworkProtocol` (`virtio-net-pci` over a private
-//!    `socketpair`) with direct PCIe MMIO Intel HDA (`-device intel-hda
-//!    -device hda-output` -> 48 kHz WAV capture) and `RNET.TAG` USB log output.
+//! Profiles:
+//! 1. Default (`--features snp-qemu`): rootless QEMU `6.2+` OVMF harness using
+//!    [`ReclaimingArenaAllocator`], 1 or 2 UEFI `SimpleNetworkProtocol` NICs
+//!    (`Port 0` Control Plane `192.168.77.2/24` + optional `Port 1` Synth Fabric
+//!    `192.168.78.2/24`), cross-fabric Studio relay, `TCP :9480` heap/audio
+//!    telemetry, and PCIe MMIO Intel HDA 48 kHz WAV output.
 //! 2. Bare metal (`--no-default-features --features hardware`): post-`ExitBootServices`
-//!    appliance enabling Ring-0 `SSE2` + `MXCSR` `FTZ|DAZ`, dual-BDF Intel VT-d /
-//!    256-bus AMD-Vi IOMMU isolation (`NIC @ 0x1000_0000`, `HDA @ 0x1020_0000`
-//!    with Read-Only `BDL`/PCM pages), `0xDEAD_0000` DMA fault negative control,
-//!    Intel `I225/I226` or Realtek `RTL8125/8126` Queue-0 PMD, PCIe Intel HDA
-//!    `0403`, and UEFI GOP HUD.
+//!    appliance using [`ReclaimingArenaAllocator`], Ring-0 `SSE2` + `MXCSR`
+//!    `FTZ|DAZ`, per-BDF disjoint [`MultiPortVtDTableStorage`] /
+//!    [`MultiPortAmdViTableStorage`] across 1–2 physical `I225/I226` or
+//!    `RTL8125/8126` NICs (`0x1000_0000`, `0x1040_0000`) + Read-Only Intel HDA
+//!    `BDL`/PCM (`0x1100_0000`), per-port `0xDEAD_0000` negative controls, and
+//!    live UEFI GOP HUD telemetry.
 
 #[cfg(all(target_os = "uefi", not(target_arch = "x86_64")))]
 compile_error!("leviathan-efi targets x86_64 UEFI.");
@@ -28,21 +31,21 @@ compile_error!("leviathan-efi targets x86_64 UEFI.");
 pub mod snp_qemu_boot {
     use core::ffi::c_void;
     use core::fmt::{self, Write};
+    use core::net::{Ipv4Addr as CoreIpv4, SocketAddrV4};
     #[cfg(target_os = "uefi")]
     use core::panic::PanicInfo;
     use core::ptr::{self, null, null_mut};
     use core::slice;
-
-    use core::net::{Ipv4Addr as CoreIpv4, SocketAddrV4};
 
     use leviathan_efi::dsp_engine::BareMetalDspEngine;
     use leviathan_efi::hda::{
         HdaController, HdaDmaLayout, HDA_DMA_PAGES, PCI_CLASS_MULTIMEDIA, PCI_SUBCLASS_HDA,
     };
     use leviathan_efi::router::{
-        MediaRouter, RouterConfig, DEFAULT_BYTEBUS_PORT, DEFAULT_RELAY_PORT,
+        DualFabricRouter, FabricId, RouteOp, RouterConfig, StudioRoute, SynthFabricConfig,
+        DEFAULT_BYTEBUS_PORT, DEFAULT_RELAY_PORT,
     };
-    use rnet_efi::alloc_arena::StaticArenaAllocator;
+    use rnet_efi::alloc_arena::ReclaimingArenaAllocator;
     use rnet_efi::dma::PAGE_SIZE;
     use rnet_efi::serial::Com1Serial;
     use rnet_efi::uefi_ffi::{
@@ -54,12 +57,13 @@ pub mod snp_qemu_boot {
     };
 
     #[cfg_attr(target_os = "uefi", global_allocator)]
-    static QEMU_HEAP: StaticArenaAllocator = StaticArenaAllocator::uninitialized();
+    static QEMU_HEAP: ReclaimingArenaAllocator = ReclaimingArenaAllocator::uninitialized();
 
-    const HEAP_PAGES: usize = 8192; // 32 MiB for rnet-core + in-place SynthRack + Pattern
-    const VM_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-    const VM_IP: [u8; 4] = [192, 168, 77, 2];
-    const PEER_IP: [u8; 4] = [192, 168, 77, 1];
+    const HEAP_PAGES: usize = 8192; // 32 MiB reclaiming slab + coalescing arena
+    const CTRL_VM_IP: [u8; 4] = [192, 168, 77, 2];
+    const CTRL_PEER_IP: [u8; 4] = [192, 168, 77, 1];
+    const SYNTH_VM_IP: [u8; 4] = [192, 168, 78, 2];
+    const SYNTH_PEER_IP: [u8; 4] = [192, 168, 78, 1];
     const EFI_ERROR: usize = 1usize << 63;
 
     const GUID_LOADED_IMAGE: EfiGuid = EfiGuid {
@@ -177,6 +181,14 @@ pub mod snp_qemu_boot {
         mode: *mut SnpMode,
     }
 
+    #[derive(Clone, Copy)]
+    struct OpenSnpPort {
+        handle: EfiHandle,
+        proto: *mut SnpProtocol,
+        mac: [u8; 6],
+        tx_page_phys: u64,
+    }
+
     struct Sink {
         usb_file: *mut EfiFile,
     }
@@ -233,28 +245,23 @@ pub mod snp_qemu_boot {
     ) -> EfiStatus {
         Com1Serial::init();
         #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
-        // SAFETY: Ring-0 x86_64 UEFI execution.
         unsafe {
             leviathan_efi::fpu::init_bare_metal_fpu_ring0();
         }
 
-        // SAFETY: Valid UEFI SystemTable & BootServices pointers on entry.
         let bs = unsafe { &*(*system_table).boot_services };
         let rt = unsafe { (*system_table).runtime_services as *mut EfiRuntimeServices };
         let _ = unsafe { (bs.set_watchdog_timer)(0, 0, 0, null()) };
 
-        // Optional RNET.TAG-gated persistent log (`LEV0001.TXT`) on boot FAT32 volume.
-        // SAFETY: Valid BootServices + image_handle.
         let (usb_file, continuous_soak) = unsafe { try_open_usb_log(bs, image_handle) };
         let mut sink = Sink { usb_file };
         sink.log(format_args!(
-            "[LEV-EFI] BEGIN Leviathan UEFI Media Router (QEMU SNP + Intel HDA 48kHz)"
+            "[LEV-EFI] BEGIN Leviathan UEFI Media Router v0.2 (ReclaimingHeap + Dual-SNP + Intel HDA 48kHz)"
         ));
 
         let mut heap_phys = 0u64;
         let mut hda_dma_phys = 0u64;
-        let mut snp_tx_phys = 0u64;
-        // SAFETY: Allocating dedicated physical pages via UEFI BootServices.
+        let mut snp_tx_pages = 0u64;
         unsafe {
             if (bs.allocate_pages)(
                 EFI_ALLOCATE_ANY_PAGES,
@@ -268,8 +275,12 @@ pub mod snp_qemu_boot {
                     HDA_DMA_PAGES,
                     &mut hda_dma_phys,
                 ) != EFI_SUCCESS
-                || (bs.allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut snp_tx_phys)
-                    != EFI_SUCCESS
+                || (bs.allocate_pages)(
+                    EFI_ALLOCATE_ANY_PAGES,
+                    EFI_LOADER_DATA,
+                    2,
+                    &mut snp_tx_pages,
+                ) != EFI_SUCCESS
             {
                 sink.log(format_args!("[LEV-EFI] FAIL AllocatePages"));
                 return 2;
@@ -277,23 +288,21 @@ pub mod snp_qemu_boot {
             QEMU_HEAP.init(heap_phys as usize, HEAP_PAGES * PAGE_SIZE);
         }
 
-        // Discover PCI Intel HDA (`0403`) + virtio-net (`1af4:1000|1041`) via UEFI PCI I/O.
-        // SAFETY: BootServices active.
-        let (hda_bar0, virtio_handle) = match unsafe { discover_qemu_pci_devices(bs, &mut sink) } {
-            Some(pair) => pair,
-            None => {
-                sink.log(format_args!(
-                    "[LEV-EFI] FAIL missing virtio-net-pci or intel-hda 0403"
-                ));
-                return 3;
-            }
-        };
+        let (hda_bar0, virtio_handles, virtio_count) =
+            match unsafe { discover_qemu_pci_devices(bs, &mut sink) } {
+                Some(t) => t,
+                None => {
+                    sink.log(format_args!(
+                        "[LEV-EFI] FAIL missing virtio-net-pci or intel-hda 0403"
+                    ));
+                    return 3;
+                }
+            };
 
         let hda_dma = match HdaDmaLayout::new_identity(hda_dma_phys) {
             Some(d) => d,
             None => return 4,
         };
-        // SAFETY: `hda_bar0` enabled with Memory + BusMaster; `hda_dma` owns 3 pages.
         let mut hda = match unsafe {
             HdaController::init(hda_bar0 as usize, hda_dma, |us| {
                 let _ = (bs.stall)(us as usize);
@@ -313,39 +322,95 @@ pub mod snp_qemu_boot {
             hda.pin_count()
         ));
 
-        // Open UEFI SimpleNetworkProtocol exclusively on virtio-net-pci.
-        // SAFETY: Valid BootServices + virtio_handle.
-        let (snp_handle, snp_ptr) =
-            match unsafe { acquire_exclusive_snp(bs, image_handle, virtio_handle) } {
-                Some(p) => p,
-                None => {
-                    sink.log(format_args!("[LEV-EFI] FAIL SNP exclusive open"));
-                    return 6;
-                }
-            };
+        let mut snp_ports: [Option<OpenSnpPort>; 2] = [None, None];
+        let opened_count = unsafe {
+            acquire_exclusive_snp_ports(
+                bs,
+                image_handle,
+                &virtio_handles[..virtio_count],
+                snp_tx_pages,
+                &mut snp_ports,
+            )
+        };
+        let ctrl_port = match snp_ports[0] {
+            Some(p) => p,
+            None => {
+                sink.log(format_args!("[LEV-EFI] FAIL SNP Port 0 open"));
+                return 6;
+            }
+        };
+        let synth_port_opt = if opened_count >= 2 {
+            snp_ports[1]
+        } else {
+            None
+        };
 
-        // Initialize in-place `BareMetalDspEngine` (`SongPlayer` + `SynthRack`) and `MediaRouter`.
         let mut dsp = BareMetalDspEngine::new_boot_demo();
-        let peer_sock = SocketAddrV4::new(
-            CoreIpv4::new(PEER_IP[0], PEER_IP[1], PEER_IP[2], PEER_IP[3]),
+        let ctrl_peer = SocketAddrV4::new(
+            CoreIpv4::new(
+                CTRL_PEER_IP[0],
+                CTRL_PEER_IP[1],
+                CTRL_PEER_IP[2],
+                CTRL_PEER_IP[3],
+            ),
             DEFAULT_RELAY_PORT,
         );
-        let mut router = match MediaRouter::new(RouterConfig {
-            local_ip: CoreIpv4::new(VM_IP[0], VM_IP[1], VM_IP[2], VM_IP[3]),
+        let synth_peer = SocketAddrV4::new(
+            CoreIpv4::new(
+                SYNTH_PEER_IP[0],
+                SYNTH_PEER_IP[1],
+                SYNTH_PEER_IP[2],
+                SYNTH_PEER_IP[3],
+            ),
+            DEFAULT_BYTEBUS_PORT,
+        );
+
+        let synth_fabric_cfg = synth_port_opt.map(|_| SynthFabricConfig {
+            local_ip: CoreIpv4::new(
+                SYNTH_VM_IP[0],
+                SYNTH_VM_IP[1],
+                SYNTH_VM_IP[2],
+                SYNTH_VM_IP[3],
+            ),
+            synth_peer,
+            prf_secret: [0x78; 16],
+        });
+
+        let mut router = match DualFabricRouter::new(RouterConfig {
+            control_ip: CoreIpv4::new(CTRL_VM_IP[0], CTRL_VM_IP[1], CTRL_VM_IP[2], CTRL_VM_IP[3]),
             bytebus_port: DEFAULT_BYTEBUS_PORT,
-            primary_peer: peer_sock,
+            control_peer: ctrl_peer,
+            synth_fabric: synth_fabric_cfg,
             tx_stream: 1,
             rx_stream: 3,
             receive_selected: true,
-            session_entropy: 0x51e7_1a74_a401,
-            prf_secret: [0x42; 16],
+            session_entropy: 0x51e7_1a74_a402,
+            control_prf_secret: [0x42; 16],
         }) {
             Some(r) => r,
             None => return 7,
         };
-        let mut eth = match EthInterface::<8>::new(InterfaceConfig {
-            local_mac: MacAddr(VM_MAC),
-            local_ip: EthIpv4(VM_IP),
+
+        // When Port 1 is present, install a cross-fabric Studio route:
+        // Port 0 (`192.168.77.1:9488`, stream 2) --Invert--> Port 1 (`192.168.78.1:9489`, stream 102)!
+        if synth_port_opt.is_some() {
+            if let Some(xfab_route) = StudioRoute::new(
+                FabricId::ControlPort0,
+                ctrl_peer,
+                2,
+                FabricId::SynthPort1,
+                synth_peer,
+                102,
+                RouteOp::Invert,
+                0xc0de_cafe_0102,
+            ) {
+                let _ = router.upsert_route(xfab_route);
+            }
+        }
+
+        let mut ctrl_eth = match EthInterface::<8>::new(InterfaceConfig {
+            local_mac: MacAddr(ctrl_port.mac),
+            local_ip: EthIpv4(CTRL_VM_IP),
             netmask: EthIpv4([255, 255, 255, 0]),
             gateway: None,
             rx_policy: Default::default(),
@@ -355,10 +420,24 @@ pub mod snp_qemu_boot {
             Err(_) => return 8,
         };
 
+        let mut synth_eth_opt = match synth_port_opt {
+            Some(sp) => EthInterface::<8>::new(InterfaceConfig {
+                local_mac: MacAddr(sp.mac),
+                local_ip: EthIpv4(SYNTH_VM_IP),
+                netmask: EthIpv4([255, 255, 255, 0]),
+                gateway: None,
+                rx_policy: Default::default(),
+                arp: Default::default(),
+            })
+            .ok(),
+            None => None,
+        };
+
         sink.log(format_args!(
-            "[LEV-EFI] NET READY 192.168.77.2:{} -> peer 192.168.77.1:{} session={}",
+            "[LEV-EFI] NET READY ports={} ctrl=192.168.77.2:{} synth_port1={} session={}",
+            router.active_port_count(),
             DEFAULT_BYTEBUS_PORT,
-            DEFAULT_RELAY_PORT,
+            synth_port_opt.is_some(),
             router.endpoint().session()
         ));
 
@@ -369,9 +448,8 @@ pub mod snp_qemu_boot {
         loop {
             let now_us = hda.poll_clock_us();
             let now_ms = now_us / 1_000;
-
-            // 1. Poll HDA LPIB and synthesize 64-frame blocks into cyclic BDL ring.
             let remote_word = router.synthesis_remote_word(now_us);
+
             let mut dur_ring = [0u64; 16];
             let mut dur_n = 0usize;
             let _ = hda.poll_and_fill(
@@ -390,59 +468,71 @@ pub mod snp_qemu_boot {
                 dsp.record_quantum_duration_us(d);
             }
 
-            // 2. Drain inbound Ethernet frames from UEFI SNP.
-            for _ in 0..16 {
-                let mut sz = rx_frame.len();
-                // SAFETY: Valid SNP protocol and stack buffer.
-                let st = unsafe {
-                    ((*snp_ptr).receive)(
-                        snp_ptr,
-                        null_mut(),
-                        &mut sz,
-                        rx_frame.as_mut_ptr(),
-                        null_mut(),
-                        null_mut(),
-                        null_mut(),
-                    )
-                };
-                if st == 0 {
-                    if let Some(raw) = rx_frame.get(..sz) {
-                        match eth.rx_frame(raw, now_ms, &mut tx_frame) {
-                            Ok(RxOutcome::ArpHandled { tx_reply_len, .. }) if tx_reply_len > 0 => {
-                                // SAFETY: Valid SNP + dedicated TX page.
-                                let _ = unsafe {
-                                    snp_transmit(
-                                        snp_ptr,
-                                        bs,
-                                        snp_tx_phys,
-                                        &tx_frame[..tx_reply_len],
-                                    )
-                                };
-                            }
-                            Ok(RxOutcome::Ipv4Packet { payload, .. }) => {
-                                router.receive_ipv4(now_us, payload);
-                            }
-                            _ => {}
-                        }
-                    }
-                } else {
-                    break;
+            // Poll Control Port 0 RX
+            unsafe {
+                poll_snp_port(
+                    ctrl_port,
+                    bs,
+                    &mut ctrl_eth,
+                    &mut router,
+                    FabricId::ControlPort0,
+                    now_us,
+                    now_ms,
+                    &mut rx_frame,
+                    &mut tx_frame,
+                );
+            }
+
+            // Poll Synth Port 1 RX (if present)
+            if let (Some(sp), Some(s_eth)) = (synth_port_opt, synth_eth_opt.as_mut()) {
+                unsafe {
+                    poll_snp_port(
+                        sp,
+                        bs,
+                        s_eth,
+                        &mut router,
+                        FabricId::SynthPort1,
+                        now_us,
+                        now_ms,
+                        &mut rx_frame,
+                        &mut tx_frame,
+                    );
                 }
             }
 
-            // 3. Step ByteBus LAN + Studio relay + BBC1 health and transmit outbound Ethernet frames.
             let timing = dsp.audio_timing(hda.xruns());
+            let heap_stats = QEMU_HEAP.stats();
+            let mut tx_ctrl = [0u8; 1514];
+            let mut tx_synth = [0u8; 1514];
             router.step(
                 dsp.local_word(),
                 dsp.bus_publications(),
                 timing,
+                heap_stats,
                 now_us,
                 |ipv4_pkt| {
                     if let Ok(TxOutcome::FrameReady(len)) =
-                        eth.tx_ipv4(ipv4_pkt, now_ms, &mut tx_frame)
+                        ctrl_eth.tx_ipv4(ipv4_pkt, now_ms, &mut tx_ctrl)
                     {
-                        // SAFETY: Valid SNP + dedicated TX page.
-                        let _ = unsafe { snp_transmit(snp_ptr, bs, snp_tx_phys, &tx_frame[..len]) };
+                        let _ = unsafe {
+                            snp_transmit(
+                                ctrl_port.proto,
+                                bs,
+                                ctrl_port.tx_page_phys,
+                                &tx_ctrl[..len],
+                            )
+                        };
+                    }
+                },
+                |ipv4_pkt| {
+                    if let (Some(sp), Some(s_eth)) = (synth_port_opt, synth_eth_opt.as_mut()) {
+                        if let Ok(TxOutcome::FrameReady(len)) =
+                            s_eth.tx_ipv4(ipv4_pkt, now_ms, &mut tx_synth)
+                        {
+                            let _ = unsafe {
+                                snp_transmit(sp.proto, bs, sp.tx_page_phys, &tx_synth[..len])
+                            };
+                        }
                     }
                 },
             );
@@ -455,16 +545,21 @@ pub mod snp_qemu_boot {
             }
 
             let m = router.metrics();
+            let need_xfab = if synth_port_opt.is_some() { 1 } else { 0 };
             let finished_lab = !continuous_soak
                 && m.bbl1_tx >= 2
                 && m.bbl1_rx_accepted >= 1
                 && m.bbc1_tx >= 1
+                && m.cross_fabric_relayed >= need_xfab
+                && m.tcp_inspections >= 1
                 && dsp.rendered_frames() >= 12_000
                 && dsp.non_silent_frames() > 0;
 
-            if finished_lab || (!continuous_soak && now_us >= 12_000_000) {
+            if finished_lab || (!continuous_soak && now_us >= 15_000_000) {
+                let hs = QEMU_HEAP.stats();
                 sink.log(format_args!(
-                    "[LEV-EFI] SUMMARY frames={} non_silent={} peak={} xruns={} misses={} bbl1_tx={} bbl1_rx={} bbc1_tx={} status={}",
+                    "[LEV-EFI] SUMMARY ports={} frames={} non_silent={} peak={} xruns={} misses={} bbl1_tx={} bbl1_rx={} bbc1_tx={} xfab={} tcp={} heap_live={} heap_oom={} status={}",
+                    router.active_port_count(),
                     dsp.rendered_frames(),
                     dsp.non_silent_frames(),
                     dsp.peak_abs_pcm(),
@@ -473,37 +568,90 @@ pub mod snp_qemu_boot {
                     m.bbl1_tx,
                     m.bbl1_rx_accepted,
                     m.bbc1_tx,
+                    m.cross_fabric_relayed,
+                    m.tcp_inspections,
+                    hs.live_bytes,
+                    hs.oom_failures,
                     if finished_lab { "IO_OK" } else { "TIMEOUT" }
                 ));
                 break;
             }
-            // SAFETY: Short 250 us UEFI yield (~5x faster than 1.333 ms 64-sample quantum).
             unsafe {
                 let _ = (bs.stall)(250);
             }
         }
 
-        // Cleanly release SNP, close USB file, and power off QEMU VM so host WAV sink flushes header!
-        // SAFETY: Valid SNP, file, and RuntimeServices pointers.
         unsafe {
-            let _ = ((*snp_ptr).shutdown)(snp_ptr);
-            let _ = ((*snp_ptr).stop)(snp_ptr);
             let close_fn: unsafe extern "win64" fn(
                 EfiHandle,
                 *const EfiGuid,
                 EfiHandle,
                 EfiHandle,
             ) -> EfiStatus = core::mem::transmute(bs.close_protocol);
-            let _ = close_fn(snp_handle, &GUID_SNP, image_handle, null_mut());
+            for p in snp_ports.into_iter().flatten() {
+                let _ = ((*p.proto).shutdown)(p.proto);
+                let _ = ((*p.proto).stop)(p.proto);
+                let _ = close_fn(p.handle, &GUID_SNP, image_handle, null_mut());
+            }
             if !sink.usb_file.is_null() {
                 let _ = ((*sink.usb_file).flush)(sink.usb_file);
                 let _ = ((*sink.usb_file).close)(sink.usb_file);
             }
             if !rt.is_null() {
-                ((*rt).reset_system)(2, EFI_SUCCESS, 0, null()); // 2 = EfiResetShutdown
+                ((*rt).reset_system)(2, EFI_SUCCESS, 0, null());
             }
         }
         EFI_SUCCESS
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn poll_snp_port(
+        port: OpenSnpPort,
+        bs: &rnet_efi::uefi_ffi::EfiBootServices,
+        eth: &mut EthInterface<8>,
+        router: &mut DualFabricRouter,
+        fabric: FabricId,
+        now_us: u64,
+        now_ms: u64,
+        rx_frame: &mut [u8; 2048],
+        tx_frame: &mut [u8; 1514],
+    ) {
+        for _ in 0..16 {
+            let mut sz = rx_frame.len();
+            let st = unsafe {
+                ((*port.proto).receive)(
+                    port.proto,
+                    null_mut(),
+                    &mut sz,
+                    rx_frame.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if st == 0 {
+                if let Some(raw) = rx_frame.get(..sz) {
+                    match eth.rx_frame(raw, now_ms, tx_frame) {
+                        Ok(RxOutcome::ArpHandled { tx_reply_len, .. }) if tx_reply_len > 0 => {
+                            let _ = unsafe {
+                                snp_transmit(
+                                    port.proto,
+                                    bs,
+                                    port.tx_page_phys,
+                                    &tx_frame[..tx_reply_len],
+                                )
+                            };
+                        }
+                        Ok(RxOutcome::Ipv4Packet { payload, .. }) => {
+                            router.receive_ipv4(fabric, now_us, payload);
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     unsafe fn snp_transmit(
@@ -516,7 +664,6 @@ pub mod snp_qemu_boot {
             return Err(EFI_ERROR | 2);
         }
         let dst = tx_page_phys as *mut u8;
-        // SAFETY: `tx_page_phys` is a dedicated 4 KiB page allocated for SNP TX.
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
             let s = ((*snp).transmit)(snp, 0, bytes.len(), dst, null_mut(), null_mut(), null_mut());
@@ -541,7 +688,7 @@ pub mod snp_qemu_boot {
     unsafe fn discover_qemu_pci_devices(
         bs: &rnet_efi::uefi_ffi::EfiBootServices,
         sink: &mut Sink,
-    ) -> Option<(u64, EfiHandle)> {
+    ) -> Option<(u64, [EfiHandle; 2], usize)> {
         let locate_buf_fn: unsafe extern "win64" fn(
             u32,
             *const EfiGuid,
@@ -565,7 +712,6 @@ pub mod snp_qemu_boot {
 
         let mut count = 0usize;
         let mut list: *mut EfiHandle = null_mut();
-        // SAFETY: LocateHandleBuffer ByProtocol(2) for EFI_PCI_IO_PROTOCOL.
         if unsafe { locate_buf_fn(2, &GUID_PCI_IO, null_mut(), &mut count, &mut list) }
             != EFI_SUCCESS
             || list.is_null()
@@ -574,7 +720,8 @@ pub mod snp_qemu_boot {
         }
         let handles = unsafe { slice::from_raw_parts(list, count.min(4096)) };
         let mut hda_bar0 = None;
-        let mut virtio_nic = None;
+        let mut virtio_nics = [null_mut(); 2];
+        let mut nic_n = 0usize;
 
         for &h in handles {
             let mut proto = null_mut();
@@ -586,15 +733,15 @@ pub mod snp_qemu_boot {
             let pci = proto.cast::<EfiPciIo>();
             let mut id_dw = 0u32;
             let mut class_dw = 0u32;
-            // Width 2 = EfiPciIoWidthUint32
             if unsafe { ((*pci).pci_read)(pci, 2, 0x00, 1, &mut id_dw) } != EFI_SUCCESS
                 || unsafe { ((*pci).pci_read)(pci, 2, 0x08, 1, &mut class_dw) } != EFI_SUCCESS
             {
                 continue;
             }
-            if matches!(id_dw, 0x1000_1af4 | 0x1041_1af4) && virtio_nic.is_none() {
+            if matches!(id_dw, 0x1000_1af4 | 0x1041_1af4) && nic_n < virtio_nics.len() {
                 let _ = unsafe { connect_fn(h, null_mut(), null_mut(), 0) };
-                virtio_nic = Some(h);
+                virtio_nics[nic_n] = h;
+                nic_n += 1;
             }
             let base_cls = (class_dw >> 24) as u8;
             let sub_cls = ((class_dw >> 16) & 0xff) as u8;
@@ -608,7 +755,6 @@ pub mod snp_qemu_boot {
                 }
                 let bar = ((bar0_hi as u64) << 32) | ((bar0_lo & 0xffff_fff0) as u64);
                 if bar != 0 {
-                    // Enable PCI Command Memory Space (bit 1), Bus Master (bit 2), Int Disable (bit 10).
                     let mut cmd_sts = 0u32;
                     let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x04, 1, &mut cmd_sts) };
                     cmd_sts |= (1 << 1) | (1 << 2) | (1 << 10);
@@ -624,17 +770,19 @@ pub mod snp_qemu_boot {
         unsafe {
             let _ = free_pool_fn(list.cast());
         }
-        match (hda_bar0, virtio_nic) {
-            (Some(b), Some(n)) => Some((b, n)),
+        match hda_bar0 {
+            Some(b) if nic_n >= 1 => Some((b, virtio_nics, nic_n)),
             _ => None,
         }
     }
 
-    unsafe fn acquire_exclusive_snp(
+    unsafe fn acquire_exclusive_snp_ports(
         bs: &rnet_efi::uefi_ffi::EfiBootServices,
         image: EfiHandle,
-        preferred_pci: EfiHandle,
-    ) -> Option<(EfiHandle, *mut SnpProtocol)> {
+        preferred_pci: &[EfiHandle],
+        tx_pages_base: u64,
+        out_ports: &mut [Option<OpenSnpPort>; 2],
+    ) -> usize {
         let locate_buf_fn: unsafe extern "win64" fn(
             u32,
             *const EfiGuid,
@@ -659,40 +807,74 @@ pub mod snp_qemu_boot {
             || list.is_null()
             || count == 0
         {
-            return None;
+            return 0;
         }
-        let handles = unsafe { slice::from_raw_parts(list, count.min(256)) };
-        let chosen = handles
-            .iter()
-            .copied()
-            .find(|&h| h == preferred_pci)
-            .unwrap_or(handles[0]);
+        let handles = unsafe { slice::from_raw_parts(list, count.min(64)) };
+        let mut candidates = [null_mut(); 2];
+        let mut cand_n = 0usize;
+
+        for &pref in preferred_pci {
+            if cand_n < 2 && handles.contains(&pref) {
+                candidates[cand_n] = pref;
+                cand_n += 1;
+            }
+        }
+        for &h in handles {
+            if cand_n < 2 && !candidates[..cand_n].contains(&h) {
+                candidates[cand_n] = h;
+                cand_n += 1;
+            }
+        }
         unsafe {
             let _ = free_pool_fn(list.cast());
         }
 
-        let mut iface = null_mut();
-        // 0x20 = EFI_OPEN_PROTOCOL_EXCLUSIVE
-        if unsafe { open_fn(chosen, &GUID_SNP, &mut iface, image, null_mut(), 0x20) } != EFI_SUCCESS
-            || iface.is_null()
-        {
-            return None;
+        let mut opened = 0usize;
+        for &h in &candidates[..cand_n] {
+            let mut iface = null_mut();
+            if unsafe { open_fn(h, &GUID_SNP, &mut iface, image, null_mut(), 0x20) } != EFI_SUCCESS
+                || iface.is_null()
+            {
+                continue;
+            }
+            let snp = iface.cast::<SnpProtocol>();
+            let mac_opt = unsafe {
+                let mode = (*snp).mode;
+                if mode.is_null() {
+                    None
+                } else {
+                    if (*mode).state == 0 && ((*snp).start)(snp) != EFI_SUCCESS {
+                        None
+                    } else if (*mode).state == 1 && ((*snp).initialize)(snp, 0, 0) != EFI_SUCCESS {
+                        None
+                    } else {
+                        let _ = ((*snp).receive_filters)(snp, 5, 0, 0, 0, null_mut());
+                        let mut m = [0u8; 6];
+                        let mac = (*mode).current_addr;
+                        m.copy_from_slice(&mac[..6]);
+                        Some(m)
+                    }
+                }
+            };
+            if let Some(mac) = mac_opt {
+                out_ports[opened] = Some(OpenSnpPort {
+                    handle: h,
+                    proto: snp,
+                    mac,
+                    tx_page_phys: tx_pages_base + (opened as u64) * (PAGE_SIZE as u64),
+                });
+                opened += 1;
+            }
         }
-        let snp = iface.cast::<SnpProtocol>();
-        unsafe {
-            let mode = (*snp).mode;
-            if mode.is_null() {
-                return None;
+        // Deterministic MAC ordering: ensure lowest MAC (`..:56`) is Port 0 and `..:57` is Port 1!
+        if opened == 2 {
+            if let (Some(p0), Some(p1)) = (out_ports[0], out_ports[1]) {
+                if p1.mac < p0.mac {
+                    out_ports.swap(0, 1);
+                }
             }
-            if (*mode).state == 0 && ((*snp).start)(snp) != EFI_SUCCESS {
-                return None;
-            }
-            if (*mode).state == 1 && ((*snp).initialize)(snp, 0, 0) != EFI_SUCCESS {
-                return None;
-            }
-            let _ = ((*snp).receive_filters)(snp, 5, 0, 0, 0, null_mut());
         }
-        Some((chosen, snp))
+        opened
     }
 
     unsafe fn try_open_usb_log(
@@ -792,31 +974,35 @@ pub mod snp_qemu_boot {
 #[cfg(all(any(target_os = "uefi", feature = "host-check"), feature = "hardware"))]
 pub mod hardware_boot {
     use core::fmt::Write;
+    use core::net::{Ipv4Addr as CoreIpv4, SocketAddrV4};
     #[cfg(target_os = "uefi")]
     use core::panic::PanicInfo;
     use core::ptr::{null, read_volatile};
     use core::slice;
 
-    use core::net::{Ipv4Addr as CoreIpv4, SocketAddrV4};
-
     use leviathan_efi::dsp_engine::BareMetalDspEngine;
     use leviathan_efi::hda::{scan_ecam_for_hda, HdaController, HdaDmaLayout, HDA_DMA_PAGES};
-    use leviathan_efi::iommu_multi::{DualAmdViTableStorage, DualVtDTableStorage};
     use leviathan_efi::router::{
-        MediaRouter, RouterConfig, DEFAULT_BYTEBUS_PORT, DEFAULT_RELAY_PORT,
+        DualFabricRouter, FabricId, RouteOp, RouterConfig, StudioRoute, SynthFabricConfig,
+        DEFAULT_BYTEBUS_PORT, DEFAULT_RELAY_PORT,
     };
     use rnet_efi::acpi::{
         parse_dmar_for_bdf, parse_ivrs_for_bdf, parse_mcfg_for_segment, parse_rsdp_xsdt_addr,
-        parse_xsdt_entries, McfgRegion,
+        parse_xsdt_entries, McfgRegion, PciBdf,
     };
-    use rnet_efi::alloc_arena::StaticArenaAllocator;
+    use rnet_efi::alloc_arena::ReclaimingArenaAllocator;
     use rnet_efi::clock::{sample_hw_entropy_u64, TscClock};
     use rnet_efi::core_bridge::BareMetalRng;
-    use rnet_efi::dma::{BounceArenaLayout, ARENA_ALLOC_PAGES, PAGE_SIZE};
-    use rnet_efi::gop_hud::{DualConsole, GopStatusHud};
-    use rnet_efi::iommu::{ActiveIommu, AmdViController, VtDController};
+    use rnet_efi::dma::{BounceArenaLayout, ARENA_ALLOC_PAGES, MAX_ISOLATED_NICS, PAGE_SIZE};
+    use rnet_efi::gop_hud::{
+        DualConsole, GopStatusHud, HudHardwareIdentity, HudLiveTelemetry, NegCtrlState,
+    };
+    use rnet_efi::iommu::{
+        ActiveIommu, AmdViController, AuxIommuDevice, MultiPortAmdViTableStorage,
+        MultiPortVtDTableStorage, NicIommuPort, VtDController,
+    };
     use rnet_efi::nic::ActiveNicPmd;
-    use rnet_efi::pci::scan_ecam_for_nic;
+    use rnet_efi::pci::{scan_ecam_for_nics, DiscoveredNic, NicKind};
     use rnet_efi::pmd::NicDriver;
     use rnet_efi::serial::Com1Serial;
     use rnet_efi::uefi_ffi::{
@@ -826,12 +1012,14 @@ pub mod hardware_boot {
     use rnet_eth::{EthInterface, InterfaceConfig, Ipv4Addr as EthIpv4, RxOutcome, TxOutcome};
 
     #[cfg_attr(target_os = "uefi", global_allocator)]
-    static HW_HEAP: StaticArenaAllocator = StaticArenaAllocator::uninitialized();
+    static HW_HEAP: ReclaimingArenaAllocator = ReclaimingArenaAllocator::uninitialized();
 
-    const HEAP_PAGES: usize = 8192; // 32 MiB unmapped-from-IOMMU heap
+    const HEAP_PAGES: usize = 8192; // 32 MiB reclaiming slab + coalescing arena
     const AMDVI_DEV_PAGES: usize = 512;
-    const LOCAL_IP: [u8; 4] = [192, 168, 77, 2];
-    const PEER_IP: [u8; 4] = [192, 168, 77, 1];
+    const CTRL_LOCAL_IP: [u8; 4] = [192, 168, 77, 2];
+    const CTRL_PEER_IP: [u8; 4] = [192, 168, 77, 1];
+    const SYNTH_LOCAL_IP: [u8; 4] = [192, 168, 78, 2];
+    const SYNTH_PEER_IP: [u8; 4] = [192, 168, 78, 1];
 
     #[cfg(target_os = "uefi")]
     #[panic_handler]
@@ -859,11 +1047,15 @@ pub mod hardware_boot {
         let gop_fb = unsafe { discover_gop_framebuffer(bs_ptr) };
 
         let mut heap_phys = 0u64;
-        let mut nic_arena_phys = 0u64;
+        let mut nic0_arena_phys = 0u64;
+        let mut nic1_arena_phys = 0u64;
         let mut hda_dma_phys = 0u64;
         let mut iommu_tbl_phys = 0u64;
-        let iommu_bytes = core::mem::size_of::<DualAmdViTableStorage<AMDVI_DEV_PAGES>>()
-            .max(core::mem::size_of::<DualVtDTableStorage>());
+        let iommu_bytes =
+            core::mem::size_of::<MultiPortAmdViTableStorage<MAX_ISOLATED_NICS, AMDVI_DEV_PAGES>>()
+                .max(core::mem::size_of::<
+                    MultiPortVtDTableStorage<MAX_ISOLATED_NICS>,
+                >());
         let iommu_pages = (iommu_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
 
         unsafe {
@@ -877,7 +1069,13 @@ pub mod hardware_boot {
                     EFI_ALLOCATE_ANY_PAGES,
                     EFI_LOADER_DATA,
                     ARENA_ALLOC_PAGES,
-                    &mut nic_arena_phys,
+                    &mut nic0_arena_phys,
+                ) != EFI_SUCCESS
+                || (bs.allocate_pages)(
+                    EFI_ALLOCATE_ANY_PAGES,
+                    EFI_LOADER_DATA,
+                    ARENA_ALLOC_PAGES,
+                    &mut nic1_arena_phys,
                 ) != EFI_SUCCESS
                 || (bs.allocate_pages)(
                     EFI_ALLOCATE_ANY_PAGES,
@@ -894,6 +1092,8 @@ pub mod hardware_boot {
             {
                 return 2;
             }
+            // Initialize page contents before borrowing the typed translation tables.
+            core::ptr::write_bytes(iommu_tbl_phys as *mut u8, 0, iommu_pages * PAGE_SIZE);
             HW_HEAP.init(heap_phys as usize, HEAP_PAGES * PAGE_SIZE);
         }
 
@@ -975,41 +1175,86 @@ pub mod hardware_boot {
             None => halt_forever(&mut hud_opt, "ACPI MCFG missing"),
         };
 
-        // Discover NIC + Intel HDA and lock down Bus Master on BOTH before IOMMU activation!
-        let nic_pci = match unsafe { scan_ecam_for_nic(mcfg) } {
-            Some(n) => n,
-            None => halt_forever(&mut hud_opt, "no I225/I226 or RTL8125/8126 NIC found"),
-        };
+        // Enumerate 1..=2 supported PCIe NICs + 1 PCIe Intel HDA controller (`0403`)
+        // and clear Bus Master on EVERY device before activating IOMMU domains!
+        let mut nics_pci = [DiscoveredNic {
+            kind: NicKind::IntelI225,
+            bdf: PciBdf::new(0, 0, 0, 0),
+            vendor_id: 0,
+            device_id: 0,
+            bar0_phys: 0,
+            mmio_bar_slot: 0,
+            ecam_fn_phys: 0,
+        }; 2];
+        let nic_count = unsafe { scan_ecam_for_nics(mcfg, &mut nics_pci) };
+        if nic_count == 0 {
+            halt_forever(
+                &mut hud_opt,
+                "no Intel I225/I226 or Realtek RTL8125/8126 NICs found",
+            );
+        }
         let hda_pci = match unsafe { scan_ecam_for_hda(mcfg) } {
             Some(h) => h,
             None => halt_forever(&mut hud_opt, "no PCIe 0403 Intel HDA controller found"),
         };
         unsafe {
-            nic_pci.disable_bus_master_enable_mmio();
+            for nic in &nics_pci[..nic_count] {
+                nic.disable_bus_master_enable_mmio();
+            }
             hda_pci.disable_bus_master_enable_mmio();
         }
 
-        let nic_arena = BounceArenaLayout::new(nic_arena_phys).unwrap();
+        let arena0 = BounceArenaLayout::for_port(nic0_arena_phys, 0).unwrap();
+        let arena1 = BounceArenaLayout::for_port(nic1_arena_phys, 1).unwrap();
         let hda_dma = HdaDmaLayout::new_iommu(hda_dma_phys).unwrap();
+        let aux_iommu = AuxIommuDevice {
+            bdf: hda_pci.bdf,
+            region: hda_dma.as_aux_dma_region().unwrap(),
+        };
+
+        let iommu_ports = [
+            NicIommuPort {
+                bdf: nics_pci[0].bdf,
+                arena: arena0,
+            },
+            NicIommuPort {
+                bdf: nics_pci[1].bdf,
+                arena: arena1,
+            },
+        ];
+        let active_ports = &iommu_ports[..nic_count];
 
         let active_iommu: ActiveIommu = if let Some(dmar_bytes) = dmar_opt {
-            let drhd = match parse_dmar_for_bdf(dmar_bytes, nic_pci.bdf) {
+            let drhd = match parse_dmar_for_bdf(dmar_bytes, nics_pci[0].bdf) {
                 Ok(d) => d,
-                Err(_) => halt_forever(&mut hud_opt, "no VT-d DRHD covers NIC BDF"),
+                Err(_) => halt_forever(&mut hud_opt, "no VT-d DRHD covers NIC 0 BDF"),
             };
+            for port in active_ports.iter().skip(1) {
+                match parse_dmar_for_bdf(dmar_bytes, port.bdf) {
+                    Ok(d) if d.register_base_phys == drhd.register_base_phys => {}
+                    _ => halt_forever(&mut hud_opt, "NIC ports span distinct VT-d DRHD units"),
+                }
+            }
+            match parse_dmar_for_bdf(dmar_bytes, hda_pci.bdf) {
+                Ok(d) if d.register_base_phys == drhd.register_base_phys => {}
+                _ => halt_forever(&mut hud_opt, "HDA BDF spans distinct VT-d DRHD unit"),
+            }
             let vtd = unsafe { VtDController::new(drhd.register_base_phys as usize) };
-            let vtd_storage = unsafe { &mut *(iommu_tbl_phys as *mut DualVtDTableStorage) };
-            vtd_storage.populate(
+            let vtd_storage = unsafe {
+                &mut *(iommu_tbl_phys as *mut MultiPortVtDTableStorage<MAX_ISOLATED_NICS>)
+            };
+            if !vtd_storage.populate(
                 iommu_tbl_phys,
-                nic_pci.bdf,
-                nic_arena,
-                Some((hda_pci.bdf, hda_dma)),
+                active_ports,
+                Some(aux_iommu),
                 vtd.prefers_3_level_agaw(),
-            );
+            ) {
+                halt_forever(&mut hud_opt, "VT-d per-BDF domain populate failed");
+            }
             let raw_bytes = unsafe {
                 slice::from_raw_parts(
                     iommu_tbl_phys as *const u8,
-                    core::mem::size_of::<DualVtDTableStorage>(),
+                    core::mem::size_of::<MultiPortVtDTableStorage<MAX_ISOLATED_NICS>>(),
                 )
             };
             if !vtd.enable_translation(iommu_tbl_phys, raw_bytes, 1_000_000) {
@@ -1017,22 +1262,42 @@ pub mod hardware_boot {
             }
             ActiveIommu::VtD(vtd)
         } else if let Some(ivrs_bytes) = ivrs_opt {
-            let ivhd = match parse_ivrs_for_bdf(ivrs_bytes, nic_pci.bdf) {
+            let ivhd = match parse_ivrs_for_bdf(ivrs_bytes, nics_pci[0].bdf) {
                 Ok(d) => d,
-                Err(_) => halt_forever(&mut hud_opt, "no AMD-Vi IVHD covers NIC segment"),
+                Err(_) => halt_forever(&mut hud_opt, "no AMD-Vi IVHD covers NIC 0 segment"),
             };
-            let amd_storage =
-                unsafe { &mut *(iommu_tbl_phys as *mut DualAmdViTableStorage<AMDVI_DEV_PAGES>) };
-            if !amd_storage.populate(
-                iommu_tbl_phys,
-                nic_pci.bdf,
-                nic_arena,
-                Some((hda_pci.bdf, hda_dma)),
-            ) {
-                halt_forever(&mut hud_opt, "AMD-Vi dual-BDF populate failed");
+            for port in active_ports.iter().skip(1) {
+                match parse_ivrs_for_bdf(ivrs_bytes, port.bdf) {
+                    Ok(d) if d.register_base_phys == ivhd.register_base_phys => {}
+                    _ => halt_forever(&mut hud_opt, "NIC ports span distinct AMD-Vi IVHD units"),
+                }
             }
-            let cmd_phys = DualAmdViTableStorage::<AMDVI_DEV_PAGES>::cmd_buf_phys(iommu_tbl_phys);
-            let evt_phys = DualAmdViTableStorage::<AMDVI_DEV_PAGES>::evt_buf_phys(iommu_tbl_phys);
+            match parse_ivrs_for_bdf(ivrs_bytes, hda_pci.bdf) {
+                Ok(d) if d.register_base_phys == ivhd.register_base_phys => {}
+                _ => halt_forever(&mut hud_opt, "HDA BDF spans distinct AMD-Vi IVHD unit"),
+            }
+            let amd_storage = unsafe {
+                &mut *(iommu_tbl_phys
+                    as *mut MultiPortAmdViTableStorage<MAX_ISOLATED_NICS, AMDVI_DEV_PAGES>)
+            };
+            let mut active_domains = [(PciBdf::new(0, 0, 0, 0), 0u16); 5];
+            let dom_n = amd_storage.populate(
+                iommu_tbl_phys,
+                active_ports,
+                Some(aux_iommu),
+                &mut active_domains,
+            );
+            if dom_n == 0 {
+                halt_forever(&mut hud_opt, "AMD-Vi per-BDF domain populate failed");
+            }
+            let cmd_phys =
+                MultiPortAmdViTableStorage::<MAX_ISOLATED_NICS, AMDVI_DEV_PAGES>::cmd_buf_phys(
+                    iommu_tbl_phys,
+                );
+            let evt_phys =
+                MultiPortAmdViTableStorage::<MAX_ISOLATED_NICS, AMDVI_DEV_PAGES>::evt_buf_phys(
+                    iommu_tbl_phys,
+                );
             let amdvi = unsafe {
                 AmdViController::new(
                     ivhd.register_base_phys as usize,
@@ -1045,13 +1310,21 @@ pub mod hardware_boot {
             let raw_bytes = unsafe {
                 slice::from_raw_parts(
                     iommu_tbl_phys as *const u8,
-                    core::mem::size_of::<DualAmdViTableStorage<AMDVI_DEV_PAGES>>(),
+                    core::mem::size_of::<
+                        MultiPortAmdViTableStorage<MAX_ISOLATED_NICS, AMDVI_DEV_PAGES>,
+                    >(),
                 )
             };
-            if !amdvi
-                .enable_translation(nic_pci.bdf, 1, raw_bytes, 1_000_000, || clock.delay_us(10))
-            {
-                halt_forever(&mut hud_opt, "AMD-Vi COMPLETION_WAIT timed out");
+            if !amdvi.enable_translation_multi(
+                &active_domains[..dom_n],
+                raw_bytes,
+                1_000_000,
+                || clock.delay_us(10),
+            ) {
+                halt_forever(
+                    &mut hud_opt,
+                    "AMD-Vi multi-domain COMPLETION_WAIT timed out",
+                );
             }
             ActiveIommu::AmdVi(amdvi)
         } else {
@@ -1059,23 +1332,58 @@ pub mod hardware_boot {
         };
 
         unsafe {
-            nic_pci.enable_bus_master();
+            for nic in &nics_pci[..nic_count] {
+                nic.enable_bus_master();
+            }
             hda_pci.enable_bus_master();
         }
 
-        let mut nic = match unsafe { ActiveNicPmd::init_discovered(nic_pci, nic_arena, 1_000_000) }
-        {
-            Ok(n) => n,
-            Err(_) => halt_forever(&mut hud_opt, "NIC PMD init failed"),
-        };
-        if nic
-            .verify_iommu_negative_control(&active_iommu, nic_pci.bdf.source_id(), 200_000, || {
-                clock.delay_us(2)
-            })
+        // Bring up Port 0 (Control Plane) and execute mandatory 0xDEAD_0000 negative control!
+        let mut nic0 =
+            match unsafe { ActiveNicPmd::init_discovered(nics_pci[0], arena0, 1_000_000) } {
+                Ok(n) => n,
+                Err(_) => halt_forever(&mut hud_opt, "NIC Port 0 PMD init failed"),
+            };
+        if nic0
+            .verify_iommu_negative_control(
+                &active_iommu,
+                nics_pci[0].bdf.source_id(),
+                200_000,
+                || clock.delay_us(2),
+            )
             .is_err()
         {
-            halt_forever(&mut hud_opt, "0xDEAD_0000 IOMMU negative control failed");
+            halt_forever(
+                &mut hud_opt,
+                "Port 0 0xDEAD_0000 IOMMU negative control failed",
+            );
         }
+
+        // Optionally bring up Port 1 (Dedicated Synth Fabric) and execute its own 0xDEAD_0000 negative control!
+        let mut nic1_opt = if nic_count >= 2 {
+            let mut n1 =
+                match unsafe { ActiveNicPmd::init_discovered(nics_pci[1], arena1, 1_000_000) } {
+                    Ok(n) => n,
+                    Err(_) => halt_forever(&mut hud_opt, "NIC Port 1 PMD init failed"),
+                };
+            if n1
+                .verify_iommu_negative_control(
+                    &active_iommu,
+                    nics_pci[1].bdf.source_id(),
+                    200_000,
+                    || clock.delay_us(2),
+                )
+                .is_err()
+            {
+                halt_forever(
+                    &mut hud_opt,
+                    "Port 1 0xDEAD_0000 IOMMU negative control failed",
+                );
+            }
+            Some(n1)
+        } else {
+            None
+        };
 
         let mut hda = match unsafe {
             HdaController::init(hda_pci.bar0_phys as usize, hda_dma, |us| clock.delay_us(us))
@@ -1091,55 +1399,135 @@ pub mod hardware_boot {
                 sample_hw_entropy_u64().0,
                 sample_hw_entropy_u64().0,
             ],
-            nic.mac_addr(),
+            nic0.mac_addr(),
             clock.cycles_per_ms(),
         );
-        let mut prf_secret = [0u8; 16];
-        rng.fill_bytes(&mut prf_secret);
+        let mut ctrl_prf = [0u8; 16];
+        let mut synth_prf = [0u8; 16];
+        rng.fill_bytes(&mut ctrl_prf);
+        rng.fill_bytes(&mut synth_prf);
 
-        let mut dsp = BareMetalDspEngine::new_boot_demo();
-        let peer_sock = SocketAddrV4::new(
-            CoreIpv4::new(PEER_IP[0], PEER_IP[1], PEER_IP[2], PEER_IP[3]),
+        let ctrl_peer = SocketAddrV4::new(
+            CoreIpv4::new(
+                CTRL_PEER_IP[0],
+                CTRL_PEER_IP[1],
+                CTRL_PEER_IP[2],
+                CTRL_PEER_IP[3],
+            ),
             DEFAULT_RELAY_PORT,
         );
-        let mut router = match MediaRouter::new(RouterConfig {
-            local_ip: CoreIpv4::new(LOCAL_IP[0], LOCAL_IP[1], LOCAL_IP[2], LOCAL_IP[3]),
+        let synth_peer = SocketAddrV4::new(
+            CoreIpv4::new(
+                SYNTH_PEER_IP[0],
+                SYNTH_PEER_IP[1],
+                SYNTH_PEER_IP[2],
+                SYNTH_PEER_IP[3],
+            ),
+            DEFAULT_BYTEBUS_PORT,
+        );
+
+        let synth_fabric = nic1_opt.as_ref().map(|_| SynthFabricConfig {
+            local_ip: CoreIpv4::new(
+                SYNTH_LOCAL_IP[0],
+                SYNTH_LOCAL_IP[1],
+                SYNTH_LOCAL_IP[2],
+                SYNTH_LOCAL_IP[3],
+            ),
+            synth_peer,
+            prf_secret: synth_prf,
+        });
+
+        let mut dsp = BareMetalDspEngine::new_boot_demo();
+        let mut router = match DualFabricRouter::new(RouterConfig {
+            control_ip: CoreIpv4::new(
+                CTRL_LOCAL_IP[0],
+                CTRL_LOCAL_IP[1],
+                CTRL_LOCAL_IP[2],
+                CTRL_LOCAL_IP[3],
+            ),
             bytebus_port: DEFAULT_BYTEBUS_PORT,
-            primary_peer: peer_sock,
+            control_peer: ctrl_peer,
+            synth_fabric,
             tx_stream: 1,
             rx_stream: 3,
             receive_selected: true,
             session_entropy: rng.next_u64(),
-            prf_secret,
+            control_prf_secret: ctrl_prf,
         }) {
             Some(r) => r,
-            None => halt_forever(&mut hud_opt, "MediaRouter config invalid"),
+            None => halt_forever(&mut hud_opt, "DualFabricRouter config invalid"),
         };
 
-        let mut eth = match EthInterface::<16>::new(InterfaceConfig {
-            local_mac: nic.mac_addr(),
-            local_ip: EthIpv4(LOCAL_IP),
+        if nic1_opt.is_some() {
+            if let Some(route) = StudioRoute::new(
+                FabricId::ControlPort0,
+                ctrl_peer,
+                2,
+                FabricId::SynthPort1,
+                synth_peer,
+                102,
+                RouteOp::Identity,
+                rng.next_u64(),
+            ) {
+                let _ = router.upsert_route(route);
+            }
+        }
+
+        let mut eth0 = match EthInterface::<16>::new(InterfaceConfig {
+            local_mac: nic0.mac_addr(),
+            local_ip: EthIpv4(CTRL_LOCAL_IP),
             netmask: EthIpv4([255, 255, 255, 0]),
-            gateway: Some(EthIpv4(PEER_IP)),
+            gateway: Some(EthIpv4(CTRL_PEER_IP)),
             rx_policy: Default::default(),
             arp: Default::default(),
         }) {
             Ok(e) => e,
-            Err(_) => halt_forever(&mut hud_opt, "EthInterface init failed"),
+            Err(_) => halt_forever(&mut hud_opt, "Port 0 EthInterface init failed"),
         };
+
+        let mut eth1_opt = match nic1_opt.as_ref() {
+            Some(n1) => EthInterface::<16>::new(InterfaceConfig {
+                local_mac: n1.mac_addr(),
+                local_ip: EthIpv4(SYNTH_LOCAL_IP),
+                netmask: EthIpv4([255, 255, 255, 0]),
+                gateway: Some(EthIpv4(SYNTH_PEER_IP)),
+                rx_policy: Default::default(),
+                arp: Default::default(),
+            })
+            .ok(),
+            None => None,
+        };
+
+        if let Some(hud) = hud_opt.as_mut() {
+            hud.render_identity(&HudHardwareIdentity {
+                iommu_name: active_iommu.backend_name(),
+                iommu_mmio_phys: active_iommu.mmio_base_phys(),
+                neg_ctrl: NegCtrlState::Passed,
+                nic_vendor: nics_pci[0].vendor_id,
+                nic_device: nics_pci[0].device_id,
+                nic_bdf: nics_pci[0].bdf,
+                mac: nic0.mac_addr(),
+                local_ip: EthIpv4(CTRL_LOCAL_IP),
+                gateway_ip: EthIpv4(CTRL_PEER_IP),
+            });
+        }
 
         let _ = writeln!(
             DualConsole {
                 hud: hud_opt.as_mut()
             },
-            "[leviathan-efi] LIVE {} + HDA cad={} session={}",
-            nic.driver_name(),
+            "[leviathan-efi v0.2] LIVE ports={} port0={} HDA cad={} session={}",
+            router.active_port_count(),
+            nic0.driver_name(),
             hda.codec_cad(),
             router.endpoint().session()
         );
 
         let mut rx_buf = [0u8; 2048];
         let mut tx_frame = [0u8; 1514];
+        let mut last_hud_sec = u64::MAX;
+        let mut runtime_faults = 0u64;
+
         loop {
             let now_us = hda.poll_clock_us();
             let now_ms = now_us / 1_000;
@@ -1163,38 +1551,93 @@ pub mod hardware_boot {
                 dsp.record_quantum_duration_us(d);
             }
 
+            // Poll Port 0 (Control Plane) RX
             for _ in 0..16 {
-                let n = match nic.poll_rx(&mut rx_buf) {
+                let n = match nic0.poll_rx(&mut rx_buf) {
                     Some(len) => len,
                     None => break,
                 };
                 if let Some(raw) = rx_buf.get(..n) {
-                    match eth.rx_frame(raw, now_ms, &mut tx_frame) {
+                    match eth0.rx_frame(raw, now_ms, &mut tx_frame) {
                         Ok(RxOutcome::ArpHandled { tx_reply_len, .. }) if tx_reply_len > 0 => {
-                            let _ = nic.submit_tx(&tx_frame[..tx_reply_len]);
+                            let _ = nic0.submit_tx(&tx_frame[..tx_reply_len]);
                         }
                         Ok(RxOutcome::Ipv4Packet { payload, .. }) => {
-                            router.receive_ipv4(now_us, payload);
+                            router.receive_ipv4(FabricId::ControlPort0, now_us, payload);
                         }
                         _ => {}
                     }
                 }
             }
 
+            // Poll Port 1 (Dedicated Synth Fabric) RX
+            if let (Some(n1), Some(e1)) = (nic1_opt.as_mut(), eth1_opt.as_mut()) {
+                for _ in 0..16 {
+                    let n = match n1.poll_rx(&mut rx_buf) {
+                        Some(len) => len,
+                        None => break,
+                    };
+                    if let Some(raw) = rx_buf.get(..n) {
+                        match e1.rx_frame(raw, now_ms, &mut tx_frame) {
+                            Ok(RxOutcome::ArpHandled { tx_reply_len, .. }) if tx_reply_len > 0 => {
+                                let _ = n1.submit_tx(&tx_frame[..tx_reply_len]);
+                            }
+                            Ok(RxOutcome::Ipv4Packet { payload, .. }) => {
+                                router.receive_ipv4(FabricId::SynthPort1, now_us, payload);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
             let timing = dsp.audio_timing(hda.xruns());
+            let heap_stats = HW_HEAP.stats();
+            let mut tx_ctrl = [0u8; 1514];
+            let mut tx_synth = [0u8; 1514];
             router.step(
                 dsp.local_word(),
                 dsp.bus_publications(),
                 timing,
+                heap_stats,
                 now_us,
                 |ipv4_pkt| {
                     if let Ok(TxOutcome::FrameReady(len)) =
-                        eth.tx_ipv4(ipv4_pkt, now_ms, &mut tx_frame)
+                        eth0.tx_ipv4(ipv4_pkt, now_ms, &mut tx_ctrl)
                     {
-                        let _ = nic.submit_tx(&tx_frame[..len]);
+                        let _ = nic0.submit_tx(&tx_ctrl[..len]);
+                    }
+                },
+                |ipv4_pkt| {
+                    if let (Some(n1), Some(e1)) = (nic1_opt.as_mut(), eth1_opt.as_mut()) {
+                        if let Ok(TxOutcome::FrameReady(len)) =
+                            e1.tx_ipv4(ipv4_pkt, now_ms, &mut tx_synth)
+                        {
+                            let _ = n1.submit_tx(&tx_synth[..len]);
+                        }
                     }
                 },
             );
+
+            // 1 Hz GOP HUD telemetry refresh + runtime IOMMU fault monitor
+            let up_sec = now_ms / 1_000;
+            if up_sec != last_hud_sec {
+                last_hud_sec = up_sec;
+                if active_iommu.poll_and_clear_fault().is_some() {
+                    runtime_faults = runtime_faults.saturating_add(1);
+                }
+                if let Some(hud) = hud_opt.as_mut() {
+                    let m = router.metrics();
+                    hud.render_telemetry(&HudLiveTelemetry {
+                        uptime_secs: up_sec,
+                        link_up: nic0.is_link_up(),
+                        eth: *eth0.stats(),
+                        icmp_echo_replies: m.bbl1_tx,
+                        udp_replies: m.bbl1_rx_accepted + m.relayed_frames,
+                        runtime_iommu_faults: runtime_faults,
+                    });
+                }
+            }
         }
     }
 
@@ -1213,5 +1656,5 @@ pub mod hardware_boot {
 #[cfg(not(target_os = "uefi"))]
 fn main() {
     leviathan_efi::fpu::init_host_or_noop_mxcsr();
-    println!("Build for UEFI with: ./scripts/build_uefi.sh [snp-qemu|hardware]");
+    println!("Build for UEFI with: ./scripts/build_uefi.sh [snp-qemu|live-qemu|hardware]");
 }

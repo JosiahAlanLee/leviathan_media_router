@@ -1,4 +1,4 @@
-# Leviathan Media Router
+# Leviathan Media Router v0.2
 
 A bootable Rust instrument that plays a tracker pattern and responds to control messages over Ethernet. It runs as an x86-64 UEFI application. The music is synthesized on the machine that boots it.
 
@@ -10,31 +10,30 @@ A bootable Rust instrument that plays a tracker pattern and responds to control 
 
 A 16-row pattern runs at 124 BPM. A kick keeps time under an eighth-note ByteBus pulse, syncopated four-operator FM bass and an Otis Twin drone. The test peer sends `0xA5` to the ByteBus voice. The register published by the tracker stays local, so the two endpoints can influence each other without echoing every received word back.
 
-```text
-Private test peer                         UEFI instrument
-192.168.77.1:9488                         192.168.77.2:9489
-                       stream 3 ───────►  Arr-net → ByteBus → SynthRack → Intel HDA
-                       stream 1 ◄───────  local register                48 kHz stereo
-                   health query ───────►
-                   timing reply ◄───────
-```
+| Link | Test peer | Firmware | Job |
+| --- | --- | --- | --- |
+| Control | 192.168.77.1 UDP 9488 | 192.168.77.2 UDP 9489 | Studio routes and health queries, with status on TCP 9480 |
+| Synth | 192.168.78.1 UDP 9489 | 192.168.78.2 UDP 9489 | Publishes stream 1 and receives stream 3 |
 
-Only control state travels over the network. The endpoint sends at most 25 updates per second and releases the remote word after 750 ms without a fresh packet. The [wire protocol](https://github.com/JosiahAlanLee/Leviathan/blob/main/docs/BYTEBUS_LAN.md) has no authentication. Keep it on a trusted private link. The QEMU test uses a private socket pair with no network uplink.
+The QEMU harness sends 0x0F on control stream 2 and expects 0xF0 on synth stream 102. This tests an explicit ByteBus route. Ordinary IP traffic stays on its own link. The hardware profile uses the identity transform on the same route. Single-NIC firmware combines the two roles when only one supported device is found.
+
+Only control state travels over the network. The endpoint sends at most 25 updates per second and releases the remote word after 750 ms without a fresh packet. The [wire protocol](https://github.com/JosiahAlanLee/Leviathan/blob/main/docs/BYTEBUS_LAN.md) has no authentication. Keep it on a trusted private link. The QEMU test uses two private socket pairs with no network uplink.
 
 ## Reproduce the prototype
 
-Cargo expects three sibling checkouts with the names below. Run these commands in a fresh directory. They pin the tested upstream code, including [Leviathan PR #373](https://github.com/JosiahAlanLee/Leviathan/pull/373). [Arr-net PR #4](https://github.com/JosiahAlanLee/arr_net/pull/4) adds a documentation link and can merge independently.
+Keep the v0.2 router, Arr-net with the multi-device changes, and [Leviathan #373](https://github.com/JosiahAlanLee/Leviathan/pull/373) in sibling directories named `leviathan_media_router`, `arr_net` and `Leviathan`. The review bundle includes both patches. Run the following in its extracted directory if starting from the upstream base revisions.
 
 ```sh
 git clone https://github.com/JosiahAlanLee/arr_net.git arr_net
-git -C arr_net switch --detach 79e01678783c4679edf4071de810c3c80c03d75e
+git -C arr_net switch --detach afd40657b83d8c2c88bcb7ab232e93c7d953ecae
+git -C arr_net apply ../arr-net-v02.patch
 git clone https://github.com/JosiahAlanLee/Leviathan.git Leviathan
 git -C Leviathan fetch origin refs/pull/373/head
 git -C Leviathan switch --detach b26c4befbd5da2e7d526f6486b375168b19fc679
 git clone https://github.com/JosiahAlanLee/leviathan_media_router.git
+git -C leviathan_media_router switch --detach c9124c7cfb7f9040c7c6ec17e4a81e77c95d69d1
+git -C leviathan_media_router apply ../router-v02.patch
 cd leviathan_media_router
-# While the implementation is under review, select its branch.
-test -f Cargo.toml || git switch codex/uefi-bytebus-router
 ```
 
 ### Check the instrument on the host
@@ -75,18 +74,18 @@ python3 scripts/vm_media_router.py
 
 This boots a fresh VM and exits unsuccessfully if the final log records any underruns or missed render deadlines. The explicit `--smoke` option still reports those failures but checks only I/O for its exit status. Each invocation replaces the previous capture.
 
-In the initial QEMU TCG runs, both boots exchanged packets and rendered 12,288 non-silent frames. Each recorded **24 underruns and 192 missed deadlines**. The driver requests 64 frames every 1.33 ms and queues 16 periods, about 21.33 ms of buffer capacity. Those figures describe the render schedule. End-to-end latency remains unmeasured.
+In the v0.2 QEMU TCG tests, all three boots exchanged packets and rendered 12,288 non-silent frames. Each recorded **24 underruns and 192 missed deadlines**. The driver requests 64 frames every 1.33 ms and queues 16 periods, about 21.33 ms of buffer capacity. Those figures describe the render schedule. End-to-end latency remains unmeasured.
 
 The [driver](src/hda.rs) acknowledges codec responses with controller interrupts masked. Reading time for the network loop preserves the elapsed interval used to detect a full DMA ring wrap. Early health replies and non-silent WAV data alone can miss a buffer repeating while synthesis falls behind.
 
 ## Source map
 
 - [Firmware entry points](src/main.rs) run the QEMU and hardware loops.
-- [Router](src/router.rs) connects the network stack to the shared endpoint. Eight optional relay slots support identity, inversion, AND and XOR. The demo leaves those slots empty.
+- [Router](src/router.rs) connects the network stack to the shared endpoint. Eight optional relay slots support identity, inversion, AND and XOR. The dual-NIC demo configures one slot.
 - [DSP engine](src/dsp_engine.rs) owns the demo pattern, synthesis and callback timing.
-- [DMA mappings](src/iommu_multi.rs) and [floating-point setup](src/fpu.rs) support the experimental hardware path.
+- DMA mappings in Arr-net’s `rnet-efi` and [floating-point setup](src/fpu.rs) support the experimental hardware path.
 
-The hardware profile leaves boot services and attempts direct control of a network adapter and HDA device. It has only been compiled. Device compatibility, DMA isolation and audio performance remain unverified. To compile it locally without writing any physical media, run `bash scripts/build_uefi.sh hardware`.
+The hardware profile leaves boot services and attempts direct control of up to two network adapters and one HDA device. It has only been compiled. Device compatibility, DMA isolation and audio performance remain unverified. To compile it locally without writing any physical media, run `bash scripts/build_uefi.sh hardware`.
 
 ## License
 
