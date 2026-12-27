@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: BSD-3-Clause
+[package]
+name = "leviathan-efi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "BSD-3-Clause"
+publish = false
+description = "Freestanding x86_64-unknown-uefi bare-metal DSP media-router linking arr_net, leviathan-core::bytebus_lan, leviathan-dsp, and a polled PCIe Intel HDA 48 kHz BDL driver"
+
+[features]
+default = ["snp-qemu"]
+# Rootless QEMU 6.2+ OVMF harness: UEFI SimpleNetworkProtocol (virtio-net-pci socketpair)
+# paired with direct PCIe MMIO Intel HDA (-device intel-hda -device hda-output -> 48 kHz WAV).
+snp-qemu = []
+# Post-ExitBootServices bare-metal mode: dual-BDF Intel VT-d / AMD-Vi IOMMU isolation,
+# Intel I225/I226 or Realtek RTL8125/8126 Queue-0 PMD, PCIe Intel HDA 0403, and GOP HUD.
+hardware = []
+# Allows host Linux `cargo test --features host-check` to type-check UEFI boot paths and run unit tests.
+host-check = []
+
+[dependencies]
+rnet-eth = { path = "../arr_net/crates/rnet-eth", default-features = false }
+rnet-core = { path = "../arr_net/crates/rnet-core", default-features = false }
+rnet-efi = { path = "../arr_net/crates/rnet-efi", default-features = false }
+leviathan-core = { path = "../Leviathan/crates/leviathan-core", default-features = false }
+leviathan-dsp = { path = "../Leviathan/crates/leviathan-dsp", default-features = false }
+
+[[bin]]
+name = "leviathan-efi"
+path = "src/main.rs"
+
+[profile.release]
+overflow-checks = true
+debug = 1
+
+[profile.efi]
+inherits = "release"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+panic = "abort"

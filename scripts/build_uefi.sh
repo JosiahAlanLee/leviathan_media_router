@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-3-Clause
+# Build bootable GPT/FAT32 UEFI image (`leviathan-router.img.gz` + `leviathan-usb.zip`)
+# matching JosiahAlanLee/arr_net/scripts/uefi/build.sh conventions.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+export PATH="${RNET_VM_PREFIX:-/usr}/bin:$PATH:/usr/sbin"
+export CARGO_TARGET_DIR="$PWD/target"
+export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+
+target="x86_64-unknown-uefi"
+mode="${1:-snp-qemu}"
+
+case "$mode" in
+  snp-qemu)
+    name="leviathan-router-qemu"
+    tag_text="ARRNET-DIAG-1"
+    features=()
+    ;;
+  live-qemu)
+    name="leviathan-router-live"
+    tag_text="LEVIATHAN-LIVE-1"
+    features=()
+    ;;
+  hardware)
+    name="leviathan-router-hw"
+    tag_text="LEVIATHAN-LIVE-1"
+    features=(--no-default-features --features hardware)
+    ;;
+  *)
+    echo "Usage: $0 [snp-qemu|live-qemu|hardware]" >&2
+    exit 2
+    ;;
+esac
+
+cargo build --profile efi --target "$target" --bin leviathan-efi "${features[@]}"
+
+mkdir -p target/uefi
+cd target/uefi
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+
+stage="$tmp/files"
+mkdir -p "$stage/EFI/BOOT"
+cp "../$target/efi/leviathan-efi.efi" "$stage/EFI/BOOT/BOOTX64.EFI"
+printf '%s' "$tag_text" > "$stage/RNET.TAG"
+
+img="$tmp/$name.img"
+truncate -s 96M "$img"
+sgdisk -n 1:2048:194559 -t 1:EF00 -c 1:LEVIATHAN "$img" >/dev/null
+mkfs.fat -F32 -h 2048 -n LEVIATHAN -C "$tmp/esp.fat" 96256
+mmd -i "$tmp/esp.fat" ::/EFI ::/EFI/BOOT
+mcopy -i "$tmp/esp.fat" "$stage/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/
+mcopy -i "$tmp/esp.fat" "$stage/RNET.TAG" ::/
+dd if="$tmp/esp.fat" of="$img" bs=1M seek=1 conv=notrunc,sparse status=none
+sgdisk -v "$img" >/dev/null
+mdir -i "$img@@1048576" ::/EFI/BOOT
+
+mv "$img" "$name.img"
+gzip -n -9 -c "$name.img" > "$name.img.gz"
+(cd "$stage" && zip -Xq "$tmp/$name-usb.zip" EFI/BOOT/BOOTX64.EFI RNET.TAG)
+mv "$tmp/$name-usb.zip" .
+
+echo "Built target/uefi/$name.img.gz and target/uefi/$name-usb.zip"
