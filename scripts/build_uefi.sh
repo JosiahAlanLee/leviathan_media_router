@@ -43,9 +43,6 @@ case "$mode" in
     mkdir -p target/uefi
     export WS_SBOM="$PWD/target/uefi/workstation.spdx.json"
     export WS_SIGNATURE="$WS_SBOM.p7s"
-    python3 scripts/workstation_inventory.py > "$WS_SBOM"
-    openssl cms -sign -binary -md sha256 -in "$WS_SBOM" -outform DER -out "$WS_SIGNATURE" \
-      -signer "$keys/db.pem" -inkey "$keys/db.key" -nosmimecap -nocerts
     export RUSTFLAGS="$RUSTFLAGS -C link-arg=/include:WORKSTATION_SBOM -C link-arg=/include:WORKSTATION_SIGNATURE"
     ;;
   hardware)
@@ -72,7 +69,26 @@ t=json.load(sys.stdin)
 if t.pop("rustc-abi",None)!="softfloat": sys.exit("Review upstream UEFI target ABI")
 t["features"]="-mmx,+sse,+sse2"
 json.dump(t,sys.stdout,indent=2)' > "$spec"
-  cargo build --locked -Zbuild-std=core,alloc -Zjson-target-spec --profile "$profile" --target "$spec" --bin leviathan-efi "${features[@]}"
+  build=(build --locked -Zbuild-std=core,alloc -Zjson-target-spec --profile "$profile" --target "$spec" --bin leviathan-efi "${features[@]}")
+  if [[ "$mode" == workstation-release ]]; then
+    # Do not reuse local dependency objects from a previous checkout.
+    unset CARGO_ENCODED_RUSTFLAGS
+    scratch=$(mktemp -d "$CARGO_TARGET_DIR/workstation.XXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    export CARGO_TARGET_DIR="$scratch"
+    python3 scripts/workstation_provenance.py capture "${build[@]}"
+    python3 scripts/workstation_inventory.py > "$WS_SBOM"
+    openssl cms -sign -binary -md sha256 -in "$WS_SBOM" -outform DER -out "$WS_SIGNATURE" \
+      -signer "$keys/db.pem" -inkey "$keys/db.key" -nosmimecap -nocerts
+    cargo "${build[@]}"
+    python3 scripts/workstation_provenance.py check "${build[@]}"
+    mkdir -p "target/$target/$profile"
+    cp "$scratch/$target/$profile/leviathan-efi.efi" "target/$target/$profile/"
+    rm -rf -- "$scratch"
+    trap - EXIT
+  else
+    cargo "${build[@]}"
+  fi
 else
   cargo build --profile efi --target "$target" --bin leviathan-efi "${features[@]}"
 fi
@@ -86,7 +102,7 @@ stage="$tmp/files"
 mkdir -p "$stage/EFI/BOOT"
 cp "../$target/$profile/leviathan-efi.efi" "$stage/EFI/BOOT/BOOTX64.EFI"
 if [[ "$mode" == workstation-release ]]; then
-  python3 ../../scripts/workstation_inventory.py "$stage/EFI/BOOT/BOOTX64.EFI" "$keys/db.pem"
+  python3 ../../scripts/workstation_inventory.py "$stage/EFI/BOOT/BOOTX64.EFI" "$keys/db.pem" .
 fi
 printf '%s' "$tag_text" > "$stage/RNET.TAG"
 

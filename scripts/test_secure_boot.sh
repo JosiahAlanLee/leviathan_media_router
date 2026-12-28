@@ -14,14 +14,16 @@ esac
 p=${RNET_VM_PREFIX:-/usr}
 export PATH="$p/bin:$PATH"
 fw=${OVMF_DIR:-$p/share/OVMF}
-sha256sum -c SHA256SUMS
-sbverify --cert db.pem BOOTX64.EFI
 if [[ "$profile" == workstation-release ]]; then
-    python3 "$repo/scripts/workstation_inventory.py" BOOTX64.EFI db.pem
+    trusted="${XDG_DATA_HOME:-$HOME/.local/share}/leviathan-efi/dev-signing/db.pem"
+    python3 "$repo/scripts/workstation_provenance.py" verify . "$trusted"
     if grep -aqE 'Shell/Files|F3 shell|SHELL: STATUS|HDA_PIN_MUX|NET_CFG|HDA_DUMP|K/L check|AUTORUN.CFG' BOOTX64.EFI; then
         echo "Unexpected development command marker" >&2
         exit 1
     fi
+else
+    sha256sum -c SHA256SUMS
+    sbverify --cert db.pem BOOTX64.EFI
 fi
 run=$(mktemp -d "$PWD/test.XXXXXX")
 echo "Evidence: $run"

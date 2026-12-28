@@ -199,7 +199,7 @@ The `workstation-release` build boots directly into the tracker with the monitor
 
 The firmware uses the boot volume for its marker, silent-start option, numbered logs, two score slots and numbered WAV takes. The session rejects other filenames and directory operations. There is no shell, configuration script execution, manual pin routing, diagnostic tone, or network setup in the release UI. The shared Rust crates still include router and networking dependencies. The release build disables default features and rejects simultaneous SNP or hardware features.
 
-Use the [private signing prerequisites](docs/private-secure-boot.md), Python 3.11+, Git checkouts of the sibling dependencies and rust-src. Initialize the development key once before building. Use the following steps in a trusted checkout.
+Use the [private signing prerequisites](docs/private-secure-boot.md), Python 3.11+, Git checkouts of the sibling dependencies at the [pinned revisions](scripts/workstation_pins.json), rust-src and rust-docs. Initialize the development key once before building. Use the following steps in a trusted checkout.
 
 ```sh
 cargo test --locked --no-default-features --features host-check,workstation-release
@@ -208,7 +208,7 @@ bash scripts/sign_efi.sh sign workstation-release
 bash scripts/test_secure_boot.sh workstation-release
 ```
 
-The build embeds an SPDX 2.3 development inventory in a read-only `.sbom` section and a detached CMS signature in `.sbomsig`. The signing and test scripts verify the embedded inventory against the local development certificate. The inventory records checkout revisions, dirty status and rebuilt runtime components. This format and its provisional identity metadata have not been approved for Microsoft submission.
+The build embeds an SPDX 2.3 development inventory in a read-only `.sbom` section and a detached CMS signature in `.sbomsig`. The signing and test scripts verify the embedded inventory against the local development certificate. The inventory binds the [build inputs and license notices](docs/workstation-provenance.md) to the rebuilt runtime components. This format and its provisional identity metadata have not been approved for Microsoft submission.
 
 The privately signed USB ZIP and VM image are under `target/uefi/private-workstation-release/`. The top-level build ZIP has no EFI signature. Only the disposable firmware stores in the test trust the development certificate. The VM verifies a score save, non-silent recording with muted monitoring, shutdown, and firmware rejection of unsigned and altered copies. Use the original l14-sse2 profile for development controls.
 

@@ -46,13 +46,25 @@ cp "$src" "$tmp/signed.img"
   sbsign --key "$keys/db.key" --cert db.pem --output EFI/BOOT/BOOTX64.EFI unsigned.efi
   sbverify --cert db.pem EFI/BOOT/BOOTX64.EFI
   if [[ "$profile" == workstation-release ]]; then
-    python3 ../../../../scripts/workstation_inventory.py EFI/BOOT/BOOTX64.EFI db.pem
+    cp ../../workstation.{inputs.json,notices.txt,spdx.json,spdx.json.p7s} .
+    python3 ../../../../scripts/workstation_inventory.py EFI/BOOT/BOOTX64.EFI db.pem .
   fi
   mcopy -o -i "$disk" EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
   mtype -i "$disk" ::/EFI/BOOT/BOOTX64.EFI | cmp - EFI/BOOT/BOOTX64.EFI
   zip -Xq leviathan-private-usb.zip EFI/BOOT/BOOTX64.EFI RNET.TAG
   mv EFI/BOOT/BOOTX64.EFI BOOTX64.EFI
-  sha256sum db.pem unsigned.efi BOOTX64.EFI signed.img leviathan-private-usb.zip > SHA256SUMS
+  if [[ "$profile" == workstation-release ]]; then
+    provenance=../../../../scripts/workstation_provenance.py
+    python3 "$provenance" checksums > SHA256SUMS
+    openssl cms -sign -binary -md sha256 -in SHA256SUMS -outform DER -out SHA256SUMS.p7s \
+      -signer db.pem -inkey "$keys/db.key" -nosmimecap -nocerts
+    python3 "$provenance" verify . "$keys/db.pem"
+  else
+    sha256sum db.pem unsigned.efi BOOTX64.EFI signed.img leviathan-private-usb.zip > SHA256SUMS
+  fi
 )
+if [[ "$profile" == workstation-release ]]; then
+  mv "$tmp"/workstation.* "$tmp/SHA256SUMS.p7s" "$out/"
+fi
 mv "$tmp"/*.{pem,efi,EFI,img,zip} "$tmp/SHA256SUMS" "$out/"
 cat "$out/SHA256SUMS"
