@@ -4,7 +4,7 @@ A bootable Rust instrument that plays a tracker pattern bank and responds to con
 
 [Leviathan](https://github.com/JosiahAlanLee/Leviathan) supplies the tracker, synthesizers and [ByteBus LAN protocol](https://github.com/JosiahAlanLee/Leviathan/blob/main/docs/BYTEBUS_LAN.md). [Arr-net](https://github.com/JosiahAlanLee/arr_net) supplies the network stack, Ethernet framing and firmware support. This repository connects them to an Intel HD Audio output driver.
 
-**Experimental.** The QEMU prototype exchanges control packets and produces stereo sound. On the test host, KVM passed the 30-second timing check. Software emulation repeated audio buffers and missed deadlines. Real hardware remains untested.
+**Experimental.** The QEMU prototype exchanges control packets and produces stereo sound. On the test host, KVM passed the 30-second timing check. Software emulation repeated audio buffers and missed deadlines. An offline tracker build, which skips networking, has booted from USB on an HP 15-f033wm laptop ([#4](https://github.com/JosiahAlanLee/leviathan_media_router/pull/4)). Analog sound output and networking on real hardware remain unverified.
 
 ## What plays
 
