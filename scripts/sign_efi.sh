@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-3-Clause
+# Private development signing only. Never access host firmware variables.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+export PATH="${RNET_VM_PREFIX:-/usr}/bin:$PATH"
+keys="${XDG_DATA_HOME:-$HOME/.local/share}/leviathan-efi/dev-signing"
+src=target/uefi/leviathan-l14-sse2.img
+out=target/uefi/private
+case "${1:-}" in
+  init)
+    mkdir -p "$(dirname "$keys")"
+    mkdir -m 700 "$keys" || { echo "Refusing to replace existing identity" >&2; exit 1; }
+    openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 1095 \
+      -subj '/CN=Leviathan EFI Development/' -addext basicConstraints=critical,CA:FALSE \
+      -addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=codeSigning \
+      -keyout "$keys/db.key" -out "$keys/db.pem"
+    openssl x509 -in "$keys/db.pem" -noout -fingerprint -sha256
+    exit ;;
+  sign) ;;
+  *) echo "Usage: $0 init | sign" >&2; exit 2 ;;
+esac
+[[ -f "$src" && -f "$keys/db.key" ]] || { echo "Build l14-sse2 and initialize keys first." >&2; exit 1; }
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/.stage.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+cp "$keys/db.pem" "$tmp/"
+cp "$src" "$tmp/signed.img"
+(
+  cd "$tmp"
+  mkdir -p EFI/BOOT
+  disk=signed.img@@1048576
+  mcopy -i "$disk" ::/EFI/BOOT/BOOTX64.EFI unsigned.efi
+  mcopy -i "$disk" ::/RNET.TAG RNET.TAG
+  cmp unsigned.efi ../../../x86_64-uefi-sse2/efi/leviathan-efi.efi
+  sbsign --key "$keys/db.key" --cert db.pem --output EFI/BOOT/BOOTX64.EFI unsigned.efi
+  sbverify --cert db.pem EFI/BOOT/BOOTX64.EFI
+  mcopy -o -i "$disk" EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+  mtype -i "$disk" ::/EFI/BOOT/BOOTX64.EFI | cmp - EFI/BOOT/BOOTX64.EFI
+  zip -Xq leviathan-private-usb.zip EFI/BOOT/BOOTX64.EFI RNET.TAG
+  mv EFI/BOOT/BOOTX64.EFI BOOTX64.EFI
+  sha256sum db.pem unsigned.efi BOOTX64.EFI signed.img leviathan-private-usb.zip > SHA256SUMS
+)
+mv "$tmp"/*.{pem,efi,EFI,img,zip} "$tmp/SHA256SUMS" "$out/"
+cat "$out/SHA256SUMS"
