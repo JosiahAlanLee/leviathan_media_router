@@ -530,6 +530,7 @@ impl WorkstationConsole {
         muted: bool,
         route: Option<bool>,
         testing: bool,
+        jack_open: bool,
     ) {
         let mut line = StackStr::<120>::new();
         if audio {
@@ -538,8 +539,16 @@ impl WorkstationConsole {
                 Some(false) => "K/L check [K]",
                 Some(true) => "K/L check [L]",
             };
-            let state = if testing { "TEST" } else { "    " };
-            let _=write!(line,"HDA 48k   Monitor {gain:3}%   {mode} {state}   ; lower   ' raise   BACKSLASH cut audio   F3 F10 F10 off");
+            let state = if gain == 0 {
+                "MUTED"
+            } else if testing {
+                "TEST"
+            } else if route.is_some() && !jack_open {
+                "CLOSED"
+            } else {
+                ""
+            };
+            let _=write!(line,"HDA 48k  Monitor {gain:3}%  {mode} {state}   ; lower  ' raise   BACKSLASH cut audio   F3 F10 F10 off");
         } else if muted {
             let _ = write!(
                 line,

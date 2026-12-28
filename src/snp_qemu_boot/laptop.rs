@@ -39,6 +39,39 @@ unsafe fn map_audio(pci: *mut EfiPciIo, sink: &mut Sink) -> Option<HdaDmaLayout>
 unsafe fn audio(bs: &EfiBootServices, sink: &mut Sink) -> Option<HdaController> {
     sink.log(format_args!("USB PCI audio scan"));
     let (bar, scan, _, _, pci) = unsafe { discover_qemu_pci_devices(bs, sink, false) }?;
+    // Intel Bay Trail HDA, as in Linux hda_intel.c (SCH snoop type).
+    // The cyclic ring lives in CPU-written memory. Request coherent reads
+    // before starting any DMA, preserving all other device control bits.
+    if scan
+        .candidates
+        .iter()
+        .any(|c| c.selected && c.vendor_id == 0x8086 && c.device_id == 0x0f04)
+    {
+        let read = || {
+            let mut word = 0u32;
+            // EFI PCI width 1 = Uint16, count one.
+            let status = unsafe { ((*pci).pci_read)(pci, 1, 0x78, 1, &mut word) };
+            (status == EFI_SUCCESS && word != 0xffff).then_some(word)
+        };
+        let Some(old) = read() else {
+            sink.log(format_args!("HDA PCI DEVCTL unavailable"));
+            return None;
+        };
+        let coherent = old & !0x0800;
+        if old != coherent
+            && unsafe { ((*pci).pci_write)(pci, 1, 0x78, 1, &coherent) } != EFI_SUCCESS
+        {
+            sink.log(format_args!("HDA snoop enable failed"));
+            return None;
+        }
+        let new = read();
+        sink.log(format_args!(
+            "HDA PCI DEVCTL before={old:#06x} after={new:x?}"
+        ));
+        if new != Some(coherent) {
+            return None;
+        }
+    }
     let dma = unsafe { map_audio(pci, sink) }?;
     sink.log(format_args!("HDA starting codec probe"));
     let mut hda = match unsafe {
@@ -90,12 +123,14 @@ unsafe fn audio(bs: &EfiBootServices, sink: &mut Sink) -> Option<HdaController> 
             return None;
         };
         sink.log(format_args!("HP21 sense={sense:#010x} mux={mux:#x} ctl={ctl:#x} speaker14={spk:#x} tag={tag:#x} fmt={fmt:#x} dac02={dl:x}/{dr:x} mix0c={ml:x}/{mr:x} jack21={hl:x}/{hr:x}"));
-        if ctl & 0xc0 != 0xc0
+        if ctl != 0
             || spk & 0x40 != 0
             || mux != 0
             || tag != 0x10
             || fmt != 0x11
-            || (dl | dr | ml | mr | hl | hr) & 0x80 != 0
+            || (dl | dr | ml | mr) & 0x80 != 0
+            || hl != 0x80
+            || hr != 0x80
         {
             sink.log(format_args!(
                 "HP headphone path unavailable, staying silent"
@@ -136,8 +171,17 @@ fn jack_check_is_bounded_balanced_and_fades() {
     assert!(samples.iter().map(|s| i64::from(*s)).sum::<i64>().abs() < 5000);
 }
 
-fn stop_audio(card: &mut HdaController, sink: &mut Sink, peak: u16) {
+fn stop_audio(card: &mut HdaController, sink: &mut Sink, peak: u16, bs: &EfiBootServices) {
     let (lpib, status) = card.stop_output();
+    let t = card.topology();
+    if leviathan_efi::hda::hp15_headphones(t.active_vendor_device_id, t.active_subsystem_id) {
+        let verified = card
+            .hp15_output(false, |us| unsafe {
+                let _ = (bs.stall)(us as usize);
+            })
+            .is_ok();
+        sink.log(format_args!("HP21 stop mute_verified={verified}"));
+    }
     sink.log(format_args!(
         "HDA stop lpib={lpib} status={status:#04x} monitor_peak={peak} xruns={}",
         card.xruns()
@@ -189,18 +233,26 @@ pub(super) unsafe fn run(
     }
     console.reload_browser(vol);
     tracker.start_workstation(&mut dsp, vol);
-    let mut gain = 4u8;
     let hp = hda.as_ref().is_some_and(|c| {
         leviathan_efi::hda::hp15_headphones(
             c.topology().active_vendor_device_id,
             c.topology().active_subsystem_id,
         )
     });
+    let mut gain = if hp { 0u8 } else { 4 };
+    let mut jack_open = false;
+    let mut opens = 0u32;
+    let mut closes = 0u32;
+    let mut check_start = None;
+    let mut allow_check_at = 0;
     let mut second = false;
     let mut check_pos = CHECK_FRAMES;
     let mut secondary_checks = 0u32;
     let mut check_peak = 0u16;
-    let mut monitor_level = 4000i32;
+    let mut level_changes = 0u32;
+    let mut last_level = gain;
+    let mut zero_mutes = 0u32;
+    let mut monitor_level = i32::from(gain) * 1000;
     let mut checks = 0u32;
     let mut live_blocks = 0u64;
     let mut live_peak = 0u16;
@@ -247,6 +299,9 @@ pub(super) unsafe fn run(
                 if testing {
                     *pair = [check_sample(check_pos); 2];
                     check_pos += 1;
+                } else if !playing {
+                    // Recording sees the original tails, the stopped monitor does not.
+                    *pair = [0; 2];
                 }
                 // Smooth key changes without stepping between stereo channels.
                 monitor_level += (target - monitor_level).clamp(-20, 20);
@@ -296,10 +351,17 @@ pub(super) unsafe fn run(
             soft_us += 1333;
             soft_us
         };
+        if check_start.is_some_and(|start| now.saturating_sub(start) >= 500_000) && !dsp.playing() {
+            // Bound the audible window independently of rendered frame count.
+            overload |= check_pos < CHECK_FRAMES || ringing != 0;
+        }
+        if dsp.playing() || (check_pos >= CHECK_FRAMES && ringing == 0) {
+            check_start = None;
+        }
         if overload || no_progress >= 4000 {
             if let Some(card) = &mut hda {
                 saved_xruns = card.xruns();
-                stop_audio(card, sink, monitor_peak);
+                stop_audio(card, sink, monitor_peak, bs);
             }
             muted = true;
             sink.log(format_args!(
@@ -325,7 +387,7 @@ pub(super) unsafe fn run(
             if key == ConsoleKey::Char(92) && hda.is_some() {
                 if let Some(mut card) = hda.take() {
                     saved_xruns = card.xruns();
-                    stop_audio(&mut card, sink, monitor_peak);
+                    stop_audio(&mut card, sink, monitor_peak, bs);
                 }
                 gain = 0;
                 muted = true;
@@ -342,13 +404,23 @@ pub(super) unsafe fn run(
             } else {
                 off = false;
                 match key {
+                    ConsoleKey::Char(b' ') if check_start.is_some() && !dsp.playing() => {
+                        check_pos = CHECK_FRAMES;
+                        check_start = None;
+                        tracker.cancel_confirmation();
+                    }
                     ConsoleKey::Char(ch @ (b'k' | b'K' | b'l' | b'L'))
                         if (hp || ch.eq_ignore_ascii_case(&b'k'))
                             && tracker.visible()
                             && !dsp.playing()
-                            && hda.is_some()
-                            && check_pos >= CHECK_FRAMES =>
-                    {
+                            && hda.is_some() =>
+                    'check: {
+                        // Require a quiet interval between presses, including EFI auto-repeat.
+                        let ready = gain > 0 && check_start.is_none() && now >= allow_check_at;
+                        allow_check_at = now.saturating_add(650_000);
+                        if !ready {
+                            break 'check;
+                        }
                         let want_second = ch.eq_ignore_ascii_case(&b'l');
                         if want_second != second {
                             if let Some(card) = &mut hda {
@@ -358,16 +430,17 @@ pub(super) unsafe fn run(
                                     })
                                     .is_err()
                                 {
-                                    stop_audio(card, sink, monitor_peak);
+                                    stop_audio(card, sink, monitor_peak, bs);
                                     sink.log(format_args!("HP21 mux switch failed"));
                                     hda = None;
                                     muted = true;
-                                    continue;
+                                    break 'check;
                                 }
                                 router.set_hda_topology(*card.topology());
                                 second = want_second;
                             }
                         }
+                        check_start = Some(now);
                         check_pos = 0;
                         checks += 1;
                         secondary_checks += u32::from(second);
@@ -375,10 +448,15 @@ pub(super) unsafe fn run(
                     }
                     ConsoleKey::Char(b';') if tracker.visible() => {
                         gain = gain.saturating_sub(2);
+                        last_level = gain;
+                        level_changes += 1;
+                        zero_mutes += u32::from(gain == 0);
                         tracker.cancel_confirmation();
                     }
                     ConsoleKey::Char(b'\'') if tracker.visible() => {
                         gain = (gain + 2).min(100);
+                        last_level = gain;
+                        level_changes += 1;
                         tracker.cancel_confirmation();
                     }
                     _ if tracker.input(key, &mut dsp, vol, &mut console) => {}
@@ -395,7 +473,43 @@ pub(super) unsafe fn run(
                 }
             }
         }
+        if gain == 0 || hda.is_none() {
+            check_start = None;
+            check_pos = CHECK_FRAMES;
+        }
+        if hp && hda.is_some() {
+            let want_open = gain != 0 && (dsp.playing() || check_start.is_some());
+            if want_open != jack_open {
+                let card = hda.as_mut().unwrap();
+                if card
+                    .hp15_output(want_open, |us| unsafe {
+                        let _ = (bs.stall)(us as usize);
+                    })
+                    .is_err()
+                {
+                    saved_xruns = card.xruns();
+                    stop_audio(card, sink, monitor_peak, bs);
+                    hda = None;
+                    muted = true;
+                    gain = 0;
+                    sink.log(format_args!("HP21 gate failure requested_open={want_open}"));
+                    continue;
+                }
+                jack_open = want_open;
+                if jack_open {
+                    opens += 1;
+                } else {
+                    closes += 1;
+                }
+                router.set_hda_topology(*card.topology());
+            }
+        }
         if let (Some(card), Some(ov)) = (&mut hda, router.pop_pending_hda_override()) {
+            // The HP monitor owns the jack. Shell overrides must not bypass mute.
+            if hp {
+                router.set_hda_topology(*card.topology());
+                continue;
+            }
             let _ = unsafe {
                 card.apply_pin_override(ov, |us| {
                     let _ = (bs.stall)(us as usize);
@@ -416,7 +530,8 @@ pub(super) unsafe fn run(
                     gain,
                     muted,
                     hp.then_some(second),
-                    check_pos < CHECK_FRAMES,
+                    check_start.is_some(),
+                    jack_open,
                 );
             } else {
                 console.refresh_shadow_grid(&router, &dsp, 0, word, timing, stats, now);
@@ -433,8 +548,16 @@ pub(super) unsafe fn run(
         }
     }
     if let Some(card) = &mut hda {
-        stop_audio(card, sink, monitor_peak);
+        stop_audio(card, sink, monitor_peak, bs);
     }
+    if hp {
+        sink.log(format_args!(
+            "HP21 verified transitions open={opens} mute={closes}"
+        ));
+    }
+    sink.log(format_args!(
+        "Monitor keys={level_changes} last_user_gain={last_level} zero_requests={zero_mutes}"
+    ));
     sink.log(format_args!(
         "Check peak={check_peak} alternate={secondary_checks} selected={} ring={}",
         if second { 1 } else { 0 },

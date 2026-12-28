@@ -125,6 +125,37 @@ fn hp15_bias<D: FnMut(u64)>(
     result
 }
 
+// HP 15-f033wm only. Stopping cyclic DMA alone leaves the analog jack open.
+// Try both independent mute mechanisms even if the first verb fails.
+#[cfg(feature = "l14")]
+fn hp15_gate(
+    open: bool,
+    mut send: impl FnMut(u8, u32) -> Result<u32, HdaError>,
+) -> Result<(), HdaError> {
+    if open {
+        send(0x14, 0x70c02)?;
+        send(0x21, 0x707c0)?;
+        send(0x21, 0x3b000)?;
+    } else {
+        let amp = send(0x21, 0x3b080);
+        let pin = send(0x21, 0x70700);
+        let supply = send(0x14, 0x70c00);
+        amp?;
+        pin?;
+        supply?;
+    }
+    let ctl = send(0x21, 0xf0700)?;
+    let left = send(0x21, 0xba000)?;
+    let right = send(0x21, 0xb8000)?;
+    let speaker = send(0x14, 0xf0700)?;
+    let expected = if open { 0 } else { 0x80 };
+    if ctl != (if open { 0xc0 } else { 0 }) || left != expected || right != expected || speaker != 0
+    {
+        return Err(HdaError::NoDacFound);
+    }
+    Ok(())
+}
+
 /// Functional classification of a PCI audio controller candidate (`0403` or `0401`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HdaPciRole {
@@ -1783,6 +1814,30 @@ impl HdaController {
         }
     }
 
+    /// Drive and verify the HP jack independently of stream RUN and PCM gain.
+    #[cfg(feature = "l14")]
+    pub fn hp15_output(&mut self, open: bool, mut delay: impl FnMut(u64)) -> Result<(), HdaError> {
+        let t = &self.topology;
+        if !hp15_headphones(t.active_vendor_device_id, t.active_subsystem_id) {
+            return Err(HdaError::NoDacFound);
+        }
+        let slot = t.pins[..t.pin_len as usize]
+            .iter()
+            .position(|p| p.nid == 0x21)
+            .ok_or(HdaError::NoDacFound)?;
+        // SAFETY: command DMA remains running independently of playback DMA.
+        let mut send = |nid, verb| unsafe { self.cmd(self.codec_cad, nid, verb, &mut delay) };
+        if let Err(e) = hp15_gate(open, &mut send) {
+            if open {
+                let _ = hp15_gate(false, send);
+            }
+            return Err(e);
+        }
+        self.topology.pins[slot].pin_ctl = if open { 0xc0 } else { 0 };
+        self.topology.pins[slot].out_amp_muted = !open;
+        Ok(())
+    }
+
     /// Select one of the two wired playback mixers while the tracker is stopped.
     #[cfg(feature = "l14")]
     pub fn hp15_select(
@@ -1807,7 +1862,7 @@ impl HdaController {
             if self.cmd(cad, 0x21, 0xf0100, &mut delay)? != index {
                 return Err(HdaError::NoDacFound);
             }
-            self.cmd(cad, 0x21, 0x3b000, &mut delay)?;
+            // Stay muted until the monitor explicitly opens the jack.
         }
         let pin = &mut self.topology.pins[slot];
         pin.selected_idx = Some(index as u8);
@@ -2306,12 +2361,23 @@ impl HdaController {
                         delay_us,
                     )?;
                 }
-                let eapd = !jack_only || pin_cap & (1 << 16) != 0;
+                // Bias initialization leaves the jack muted. Do not briefly
+                // unmute it before the offline workstation is ready.
+                let pin_ctl = if jack_only {
+                    unsafe {
+                        self.cmd(cad, nid, 0x70700, delay_us)?;
+                        self.cmd(cad, 0x14, 0x70c00, delay_us)?;
+                    }
+                    0
+                } else {
+                    pin_ctl
+                };
+                let eapd = !jack_only;
                 if eapd {
                     let _ = unsafe { self.cmd(cad, nid, 0x70c02, delay_us) };
                 }
                 let _ = unsafe { self.cmd(cad, nid, 0x70700 | u32::from(pin_ctl), delay_us) };
-                if out_amp {
+                if out_amp && !jack_only {
                     let gain = unsafe { self.unity_out_amp_gain(cad, nid, afg_amp_cap, delay_us) };
                     let _ = unsafe { self.cmd(cad, nid, 0x3b000 | gain, delay_us) };
                 }
@@ -2352,7 +2418,7 @@ impl HdaController {
                         pin_cap,
                         pin_ctl,
                         eapd_byte: if eapd { HDA_EAPD_ENABLE } else { 0 },
-                        out_amp_muted: false,
+                        out_amp_muted: jack_only,
                         overridden: false,
                         selected_idx: sel_i,
                         selected_nid: sel_n,
@@ -2695,6 +2761,46 @@ mod tests {
             encode_verb(0, 2, 0x20000 | (HDA_FMT_48K_16BIT_STEREO as u32)),
             0x0022_0011
         );
+    }
+
+    #[cfg(feature = "l14")]
+    #[test]
+    fn hp15_verifies_stereo_mute_and_attempts_shutdown_after_timeout() {
+        for open in [false, true] {
+            let mut log = std::vec::Vec::new();
+            hp15_gate(open, |n, v| {
+                log.push((n, v));
+                Ok(match (n, v) {
+                    (0x21, 0xf0700) if open => 0xc0,
+                    (0x21, 0xba000 | 0xb8000) if !open => 0x80,
+                    _ => 0,
+                })
+            })
+            .unwrap();
+            let expected = if open {
+                [(0x14, 0x70c02), (0x21, 0x707c0), (0x21, 0x3b000)]
+            } else {
+                [(0x21, 0x3b080), (0x21, 0x70700), (0x14, 0x70c00)]
+            };
+            assert!(log.starts_with(&expected));
+        }
+        for stuck in [0xba000, 0xb8000] {
+            assert!(hp15_gate(false, |_, v| Ok(
+                if matches!(v, 0xba000 | 0xb8000) && v != stuck {
+                    0x80
+                } else {
+                    0
+                }
+            ))
+            .is_err());
+        }
+        let mut attempted = std::vec::Vec::new();
+        assert!(hp15_gate(false, |_, v| {
+            attempted.push(v);
+            Err(HdaError::CorbRirbTimeout)
+        })
+        .is_err());
+        assert_eq!(attempted, [0x3b080, 0x70700, 0x70c00]);
     }
 
     #[test]
