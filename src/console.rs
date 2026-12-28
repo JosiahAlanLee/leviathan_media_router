@@ -523,10 +523,23 @@ impl WorkstationConsole {
     }
 
     #[cfg(feature = "l14")]
-    pub fn laptop_status(&mut self, audio: bool, gain: u8, muted: bool) {
+    pub fn laptop_status(
+        &mut self,
+        audio: bool,
+        gain: u8,
+        muted: bool,
+        route: Option<bool>,
+        testing: bool,
+    ) {
         let mut line = StackStr::<120>::new();
         if audio {
-            let _=write!(line,"HDA 48k   Monitor {:3}%   K check (stopped)   ; lower   ' raise   BACKSLASH cut audio   F3 F10 F10 off",gain);
+            let mode = match route {
+                None => "K check",
+                Some(false) => "K/L check [K]",
+                Some(true) => "K/L check [L]",
+            };
+            let state = if testing { "TEST" } else { "    " };
+            let _=write!(line,"HDA 48k   Monitor {gain:3}%   {mode} {state}   ; lower   ' raise   BACKSLASH cut audio   F3 F10 F10 off");
         } else if muted {
             let _ = write!(
                 line,

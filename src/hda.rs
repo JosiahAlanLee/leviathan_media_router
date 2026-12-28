@@ -29,8 +29,8 @@ pub const HDA_FRAME_BYTES: usize = 4;
 /// `64 × 4 = 256` bytes per BDL segment — an exact multiple of the Intel HDA
 /// mandatory 128-byte BDL buffer alignment!
 pub const HDA_PERIOD_BYTES: usize = HDA_QUANTUM_FRAMES * HDA_FRAME_BYTES;
-/// `16 × 256 B = 4,096 B` (1 physical 4 KiB page = `1,024` frames = `21.33 ms`).
-pub const HDA_PERIOD_COUNT: usize = 16;
+/// An extra page on the USB tracker absorbs short firmware stalls.
+pub const HDA_PERIOD_COUNT: usize = if cfg!(feature = "l14") { 32 } else { 16 };
 pub const HDA_RING_BYTES: usize = HDA_PERIOD_COUNT * HDA_PERIOD_BYTES;
 
 /// HDA Stream Format `0x0011`: PCM, 48 kHz base (`BASE=0`), `×1` (`MULT=0`),
@@ -82,6 +82,47 @@ pub const fn hp15_headphones(codec: u32, subsystem: u32) -> bool {
 
 fn hp15_jack(nid: u8, config: u32) -> bool {
     nid == 0x21 && config >> 30 == 0 && (config >> 20) & 15 == 2
+}
+
+// ALC282 direct-drive headphone startup, scoped to the HP subsystem.
+// Timing and register reference: Linux v6.12 sound/pci/hda/patch_realtek.c,
+// alc282_init and alc_fill_eapd_coef. No speaker signal is enabled.
+fn hp15_bias<D: FnMut(u64)>(
+    mut send: impl FnMut(u8, u32, &mut D) -> Result<u32, HdaError>,
+    wait: &mut D,
+) -> Result<(), HdaError> {
+    let mut coef = |index: u8, value: Option<u16>| -> Result<u16, HdaError> {
+        send(0x20, 0x50000 | u32::from(index), wait)?;
+        if let Some(v) = value {
+            send(0x20, 0x40000 | u32::from(v), wait)?;
+            Ok(v)
+        } else {
+            let v = send(0x20, 0xc0000, wait)?;
+            if v >= 0xffff {
+                return Err(HdaError::NoDacFound);
+            }
+            Ok(v as u16)
+        }
+    };
+    // Read-modify-write only the headphone power bit, keeping board trims.
+    let power = coef(0x10, None)?;
+    if power & 0x200 != 0 {
+        coef(0x10, Some(power & !0x200))?;
+    }
+    let normal = coef(0x78, None)?;
+    coef(0x78, Some(0x9004))?;
+    // Don't skip restoration if a pin command times out. Allow a plugged
+    // load the full settling interval even if detection has not settled.
+    wait(2000);
+    let result = send(0x21, 0x3b080, wait).and_then(|_| {
+        wait(85_000);
+        send(0x21, 0x70740, wait)?;
+        wait(100_000);
+        Ok(())
+    });
+    send(0x20, 0x50078, wait)?;
+    send(0x20, 0x40000 | u32::from(normal), wait)?;
+    result
 }
 
 /// Functional classification of a PCI audio controller candidate (`0403` or `0401`).
@@ -950,9 +991,13 @@ fn write_nid_slice(nids: &[u8], out: &mut dyn FmtWrite) {
 /// Audio DMA lives outside all four NIC windows.
 pub const HDA_IOVA_BASE: u64 = AUX_DMA_IOVA_BASE;
 /// Page 0: `CORB` (`0x000..0x400`) + `RIRB` (`0x800..0x1000`) (`ReadWrite`).
-/// Page 1: `BDL` (`16 × 16 B = 256 B`, `ReadOnly`!).
-/// Page 2: Cyclic 48 kHz stereo PCM ring (`4,096 B`, `ReadOnly`!).
-pub const HDA_DMA_PAGES: usize = 3;
+/// Page 1 stores descriptors. Pages 2 onward store stereo PCM.
+pub const HDA_DMA_PAGES: usize = 2 + HDA_RING_BYTES / PAGE_SIZE;
+const _: () = assert!(
+    HDA_PERIOD_COUNT.is_power_of_two()
+        && HDA_RING_BYTES % PAGE_SIZE == 0
+        && HDA_PERIOD_COUNT * 16 <= PAGE_SIZE
+);
 
 const REG_GCAP: usize = 0x00;
 const REG_GCTL: usize = 0x08;
@@ -997,7 +1042,7 @@ pub struct BdlEntry {
 
 const _: [(); 16] = [(); core::mem::size_of::<BdlEntry>()];
 
-/// Physical and DMA/IOVA layout of the 3-page (`12 KiB`) Intel HDA DMA region.
+/// Physical and DMA/IOVA layout of the Intel HDA DMA region.
 ///
 /// When an IOMMU is active (`hardware` feature), `dma_base` is [`HDA_IOVA_BASE`];
 /// in rootless QEMU TCG without a vIOMMU (`snp-qemu` feature), `dma_base == phys_base`.
@@ -1033,13 +1078,13 @@ impl HdaDmaLayout {
     /// Per-page IOMMU permission policy:
     /// - Page 0 (`CORB` + `RIRB`): `ReadWrite` (controller writes 64-bit RIRB responses).
     /// - Page 1 (`BDL`): `ReadOnly` (controller only reads descriptor list).
-    /// - Page 2 (`PCM` output ring): `ReadOnly` (controller only reads outbound audio!).
+    /// - Page 2 onward (`PCM` output ring): `ReadOnly` (controller only reads outbound audio!).
     #[inline]
     pub const fn page_mapping(&self, page_idx: usize) -> (u64, u64, DmaPerm) {
         let off = (page_idx as u64) * (PAGE_SIZE as u64);
         let perm = match page_idx {
             0 => DmaPerm::ReadWrite,
-            1 | 2 => DmaPerm::ReadOnly,
+            n if n < HDA_DMA_PAGES => DmaPerm::ReadOnly,
             _ => DmaPerm::None,
         };
         (self.phys_base + off, self.dma_base + off, perm)
@@ -1467,12 +1512,12 @@ impl HdaController {
 
     /// Resets the HDA link, enumerates the first AFG codec over `CORB`/`RIRB`,
     /// configures all DAC + Pin widgets for `0.0 dB` 48 kHz 16-bit stereo on
-    /// Stream Tag `1`, pre-zeros the 16-period cyclic `BDL` ring, and starts
+    /// Stream Tag `1`, pre-zeros the cyclic `BDL` ring, and starts
     /// Output Stream `0` (`0x80 + ISS * 0x20`).
     ///
     /// # Safety
     /// `bar0` must point to the mapped 16 KiB HDA MMIO BAR with PCI Bus Master
-    /// enabled, and `dma` must point to `HDA_DMA_PAGES` (`3`) exclusively-owned
+    /// enabled, and `dma` must point to `HDA_DMA_PAGES` exclusively-owned
     /// 4 KiB physical pages mapped at `dma.dma_base`.
     pub unsafe fn init(
         bar0: usize,
@@ -1495,8 +1540,8 @@ impl HdaController {
         dma: HdaDmaLayout,
         mut delay_us: impl FnMut(u64),
     ) -> Result<Self, HdaError> {
-        // Zero all 3 DMA pages before touching hardware pointers.
-        // SAFETY: Caller guarantees 3 contiguous 4 KiB physical pages at `dma.phys_base`.
+        // Zero all DMA pages before touching hardware pointers.
+        // SAFETY: Caller guarantees HDA_DMA_PAGES contiguous 4 KiB physical pages at `dma.phys_base`.
         unsafe {
             core::ptr::write_bytes(dma.phys_base as *mut u8, 0, HDA_DMA_PAGES * PAGE_SIZE);
         }
@@ -1666,11 +1711,11 @@ impl HdaController {
             return Err(HdaError::NoDacFound);
         }
 
-        // 4. Populate 16-entry cyclic BDL in Page 1 pointing at Page 2 PCM segments.
+        // 4. Populate the cyclic BDL in Page 1 pointing at PCM segments from Page 2 onward.
         let bdl_ptr = ctl.dma.bdl_phys() as *mut BdlEntry;
         for idx in 0..HDA_PERIOD_COUNT {
             let seg_dma = ctl.dma.period_dma(idx).unwrap_or(ctl.dma.pcm_ring_dma());
-            // SAFETY: `bdl_ptr` points to Page 1 (`4096 B` >= `16 * 16 B`).
+            // SAFETY: `bdl_ptr` points to Page 1 (`4096 B` >= `HDA_PERIOD_COUNT * 16 B`).
             unsafe {
                 write_volatile(
                     bdl_ptr.add(idx),
@@ -1736,6 +1781,38 @@ impl HdaController {
             self.w8(sd + SD_CTL_BYTE0, 0);
             state
         }
+    }
+
+    /// Select one of the two wired playback mixers while the tracker is stopped.
+    #[cfg(feature = "l14")]
+    pub fn hp15_select(
+        &mut self,
+        second: bool,
+        mut delay: impl FnMut(u64),
+    ) -> Result<(), HdaError> {
+        let t = &self.topology;
+        if !hp15_headphones(t.active_vendor_device_id, t.active_subsystem_id) {
+            return Err(HdaError::NoDacFound);
+        }
+        let slot = t.pins[..t.pin_len as usize]
+            .iter()
+            .position(|p| p.nid == 0x21 && p.conn_len == 2 && p.conn[..2] == [0x0c, 0x0d])
+            .ok_or(HdaError::NoDacFound)?;
+        let index = u32::from(second);
+        let cad = self.codec_cad;
+        // SAFETY: codec command rings remain live. Mute before switching.
+        unsafe {
+            self.cmd(cad, 0x21, 0x3b080, &mut delay)?;
+            self.cmd(cad, 0x21, 0x70100 | index, &mut delay)?;
+            if self.cmd(cad, 0x21, 0xf0100, &mut delay)? != index {
+                return Err(HdaError::NoDacFound);
+            }
+            self.cmd(cad, 0x21, 0x3b000, &mut delay)?;
+        }
+        let pin = &mut self.topology.pins[slot];
+        pin.selected_idx = Some(index as u8);
+        pin.selected_nid = Some(pin.conn[index as usize]);
+        Ok(())
     }
 
     /// Read the HP headphone path after setup. Use only standard get
@@ -2217,6 +2294,18 @@ impl HdaController {
                 if let Some((sel_idx, _, _)) = route_opt {
                     let _ = unsafe { self.cmd(cad, nid, 0x70100 | (sel_idx as u32), delay_us) };
                 }
+                if jack_only {
+                    // Keep the speaker pin off and its amp muted. The codec-wide
+                    // amplifier supply is controlled separately on node 14.
+                    unsafe {
+                        self.cmd(cad, 0x14, 0x70c02, delay_us)?;
+                    }
+                    // SAFETY: command DMA remains live throughout codec setup.
+                    hp15_bias(
+                        |node, verb, stall| unsafe { self.cmd(cad, node, verb, stall) },
+                        delay_us,
+                    )?;
+                }
                 let eapd = !jack_only || pin_cap & (1 << 16) != 0;
                 if eapd {
                     let _ = unsafe { self.cmd(cad, nid, 0x70c02, delay_us) };
@@ -2330,7 +2419,7 @@ impl HdaController {
     /// `0x70C` EAPD/BTL latch, `0x707` Pin Widget Control, and `0x3B0xx` output-amp
     /// gain/mute) and synchronizes `self.topology`.
     ///
-    /// Call right after [`Self::poll_and_fill`] when the 16-period (`21.33 ms`) DMA
+    /// Call right after [`Self::poll_and_fill`] when the cyclic DMA
     /// ring is full so the ~3–5 CORB verb round-trips never risk an audio underrun.
     ///
     /// # Safety
@@ -2496,7 +2585,7 @@ impl HdaController {
             if let Some(dst_phys) = self.dma.period_phys(slot) {
                 let dst_ptr = dst_phys as *mut [i16; 2];
                 for (i, &frame) in scratch.iter().enumerate() {
-                    // SAFETY: `dst_phys` points to a 256-byte period inside Page 2 (`4096 B`).
+                    // SAFETY: `dst_phys` points to a 256-byte period inside Page 2 onward (`4096 B`).
                     unsafe { write_volatile(dst_ptr.add(i), frame) };
                 }
             }
@@ -2541,7 +2630,8 @@ mod tests {
             layout.page_mapping(2),
             (0x4000_2000, HDA_IOVA_BASE + 0x2000, DmaPerm::ReadOnly)
         );
-        assert_eq!(layout.page_mapping(3).2, DmaPerm::None);
+        assert_eq!(layout.page_mapping(HDA_DMA_PAGES - 1).2, DmaPerm::ReadOnly);
+        assert_eq!(layout.page_mapping(HDA_DMA_PAGES).2, DmaPerm::None);
 
         assert_eq!(layout.bdl_dma() & 0x7f, 0);
         for idx in 0..HDA_PERIOD_COUNT {
@@ -2565,15 +2655,16 @@ mod tests {
         }
         assert_eq!(sched.observe_lpib(768, 0), 0);
 
-        // Wrap around from period 3 -> period 1 (14 periods consumed).
-        assert_eq!(sched.observe_lpib(256, 14), 14);
+        // Wrap around from period 3 to period 1.
+        let gap = HDA_PERIOD_COUNT - 2;
+        assert_eq!(sched.observe_lpib(256, gap as u64), gap);
         assert_eq!(sched.xruns(), 0);
-        for _ in 0..14 {
+        for _ in 0..gap {
             sched.commit_one_period();
         }
 
-        // Simulate a full-ring stall (20 periods elapsed without refilling -> 1 xrun).
-        let needed = sched.observe_lpib(512, 20);
+        // One complete lap plus one additional period.
+        let needed = sched.observe_lpib(512, HDA_PERIOD_COUNT as u64 + 1);
         assert_eq!(sched.xruns(), 1);
         assert_eq!(needed, HDA_PERIOD_COUNT);
     }
@@ -2582,9 +2673,10 @@ mod tests {
     fn network_timestamp_does_not_hide_a_dropped_dma_ring() {
         let mut clk = WalclkClock::new(0);
         let mut sched = LpibScheduler::new_prefilled();
-        assert_eq!(clk.peek_us(20 * 32_000 - 8), 26_666);
-        let (_, elapsed) = clk.sample(20 * 32_000);
-        assert_eq!(elapsed, 640_000);
+        let ticks = (HDA_PERIOD_COUNT as u32 + 4) * 32_000;
+        assert_eq!(clk.peek_us(ticks - 8), u64::from(ticks - 8) / 24);
+        let (_, elapsed) = clk.sample(ticks);
+        assert_eq!(elapsed, u64::from(ticks));
         sched.observe_lpib(4 * HDA_PERIOD_BYTES as u32, elapsed / 32_000);
         assert_eq!(sched.xruns(), 1);
     }
@@ -2603,6 +2695,28 @@ mod tests {
             encode_verb(0, 2, 0x20000 | (HDA_FMT_48K_16BIT_STEREO as u32)),
             0x0022_0011
         );
+    }
+
+    #[test]
+    fn hp15_restores_bias_before_unmuting_even_on_error() {
+        for fail in [false, true] {
+            let mut commands = std::vec::Vec::new();
+            let mut elapsed = 0;
+            let result = hp15_bias(
+                |n, v, _| {
+                    commands.push((n, v));
+                    if fail && v == 0x70740 {
+                        return Err(HdaError::CorbRirbTimeout);
+                    }
+                    Ok(if v == 0xc0000 { 0x1234 } else { 0 })
+                },
+                &mut |us| elapsed += us,
+            );
+            assert_eq!(result.is_err(), fail);
+            assert!(commands.ends_with(&[(0x20, 0x50078), (0x20, 0x41234)]));
+            assert!(commands.contains(&(0x21, 0x3b080)));
+            assert_eq!(elapsed, if fail { 87_000 } else { 187_000 });
+        }
     }
 
     #[test]

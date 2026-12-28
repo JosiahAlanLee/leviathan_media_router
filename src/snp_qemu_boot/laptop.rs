@@ -116,7 +116,7 @@ fn check_sample(frame: u32) -> i16 {
     let phase = (frame % 120) as i32;
     let env = frame.min(CHECK_FRAMES - 1 - frame).min(2400) as i64;
     let wave = i64::from(phase * (120 - phase));
-    let s = (wave * env * 4800 / (3600 * 2400)) as i16;
+    let s = (wave * env * 2400 / (3600 * 2400)) as i16;
     if frame % 240 < 120 {
         s
     } else {
@@ -131,8 +131,8 @@ fn jack_check_is_bounded_balanced_and_fades() {
     assert_eq!(samples[0], 0);
     assert_eq!(samples[CHECK_FRAMES as usize - 1], 0);
     assert_eq!(check_sample(CHECK_FRAMES), 0);
-    assert_eq!(samples.iter().copied().max(), Some(4800));
-    assert_eq!(samples.iter().copied().min(), Some(-4800));
+    assert_eq!(samples.iter().copied().max(), Some(2400));
+    assert_eq!(samples.iter().copied().min(), Some(-2400));
     assert!(samples.iter().map(|s| i64::from(*s)).sum::<i64>().abs() < 5000);
 }
 
@@ -190,7 +190,17 @@ pub(super) unsafe fn run(
     console.reload_browser(vol);
     tracker.start_workstation(&mut dsp, vol);
     let mut gain = 4u8;
+    let hp = hda.as_ref().is_some_and(|c| {
+        leviathan_efi::hda::hp15_headphones(
+            c.topology().active_vendor_device_id,
+            c.topology().active_subsystem_id,
+        )
+    });
+    let mut second = false;
     let mut check_pos = CHECK_FRAMES;
+    let mut secondary_checks = 0u32;
+    let mut check_peak = 0u16;
+    let mut monitor_level = 4000i32;
     let mut checks = 0u32;
     let mut live_blocks = 0u64;
     let mut live_peak = 0u16;
@@ -230,18 +240,23 @@ pub(super) unsafe fn run(
             } else {
                 pcm.fill([0; 2]);
             }
-            // A jack check never enters a recording. Limit it separately.
-            let level = if testing { gain.min(5) } else { gain };
+            // The test and song share one monitor gain after recording.
+            let target = i32::from(gain) * 1000;
             let mut peak = 0;
             for pair in pcm {
                 if testing {
                     *pair = [check_sample(check_pos); 2];
                     check_pos += 1;
                 }
+                // Smooth key changes without stepping between stereo channels.
+                monitor_level += (target - monitor_level).clamp(-20, 20);
                 for sample in pair {
-                    *sample = (i32::from(*sample) * i32::from(level) / 100) as i16;
+                    *sample = ((i64::from(*sample) * i64::from(monitor_level)) / 100_000) as i16;
                     peak = peak.max(sample.unsigned_abs());
                 }
+            }
+            if testing {
+                check_peak = check_peak.max(peak);
             }
             if playing {
                 live_peak = live_peak.max(peak);
@@ -264,10 +279,11 @@ pub(super) unsafe fn run(
                 n += 1;
             });
             // Detect a ring lap, including stalls inside this batch. A
-            // stalled poll must not keep replaying the last 21 ms of audio.
+            // stalled poll must not keep replaying stale audio.
             let elapsed = card.poll_clock_us().saturating_sub(us);
-            overload =
-                (was_ringing || ringing != 0) && (card.xruns() != before || elapsed >= 20_000);
+            overload = (was_ringing || ringing != 0)
+                && (card.xruns() != before
+                    || elapsed >= (leviathan_efi::hda::HDA_PERIOD_COUNT as u64 - 1) * 1_333);
             if count > 0 {
                 no_progress = 0;
             } else {
@@ -326,14 +342,35 @@ pub(super) unsafe fn run(
             } else {
                 off = false;
                 match key {
-                    ConsoleKey::Char(b'k' | b'K')
-                        if tracker.visible()
+                    ConsoleKey::Char(ch @ (b'k' | b'K' | b'l' | b'L'))
+                        if (hp || ch.eq_ignore_ascii_case(&b'k'))
+                            && tracker.visible()
                             && !dsp.playing()
                             && hda.is_some()
                             && check_pos >= CHECK_FRAMES =>
                     {
+                        let want_second = ch.eq_ignore_ascii_case(&b'l');
+                        if want_second != second {
+                            if let Some(card) = &mut hda {
+                                if card
+                                    .hp15_select(want_second, |us| unsafe {
+                                        let _ = (bs.stall)(us as usize);
+                                    })
+                                    .is_err()
+                                {
+                                    stop_audio(card, sink, monitor_peak);
+                                    sink.log(format_args!("HP21 mux switch failed"));
+                                    hda = None;
+                                    muted = true;
+                                    continue;
+                                }
+                                router.set_hda_topology(*card.topology());
+                                second = want_second;
+                            }
+                        }
                         check_pos = 0;
                         checks += 1;
+                        secondary_checks += u32::from(second);
                         tracker.cancel_confirmation();
                     }
                     ConsoleKey::Char(b';') if tracker.visible() => {
@@ -341,7 +378,7 @@ pub(super) unsafe fn run(
                         tracker.cancel_confirmation();
                     }
                     ConsoleKey::Char(b'\'') if tracker.visible() => {
-                        gain = (gain + 2).min(16);
+                        gain = (gain + 2).min(100);
                         tracker.cancel_confirmation();
                     }
                     _ if tracker.input(key, &mut dsp, vol, &mut console) => {}
@@ -374,20 +411,35 @@ pub(super) unsafe fn run(
         {
             if tracker.visible() {
                 tracker.draw(&mut console, &dsp, timing);
-                console.laptop_status(hda.is_some(), gain, muted);
+                console.laptop_status(
+                    hda.is_some(),
+                    gain,
+                    muted,
+                    hp.then_some(second),
+                    check_pos < CHECK_FRAMES,
+                );
             } else {
                 console.refresh_shadow_grid(&router, &dsp, 0, word, timing, stats, now);
             }
             last_ui = now;
         }
         console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET);
-        unsafe {
-            let _ = (bs.stall)(if hda.is_some() { 250 } else { 1333 });
+        // On the HP, one 1,333 us block took ~977 us. Sleep only on
+        // empty polls so a busy tracker can catch up after firmware work.
+        if n == 0 {
+            unsafe {
+                let _ = (bs.stall)(if hda.is_some() { 100 } else { 1333 });
+            }
         }
     }
     if let Some(card) = &mut hda {
         stop_audio(card, sink, monitor_peak);
     }
+    sink.log(format_args!(
+        "Check peak={check_peak} alternate={secondary_checks} selected={} ring={}",
+        if second { 1 } else { 0 },
+        leviathan_efi::hda::HDA_PERIOD_COUNT
+    ));
     sink.log(format_args!("Monitor checks={checks} music_blocks={live_blocks} music_peak={live_peak} mix_peak={} gain={gain} mean_us={} max_us={max_us} sse2={}",dsp.peak_abs_pcm(),total_us/measured.max(1),cfg!(target_feature="sse2")));
     sink.log(format_args!(
         "USB power off frames={} xruns={} misses={:?}",
