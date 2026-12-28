@@ -68,7 +68,11 @@ impl Recorder {
             match vol.read_file(path, &mut [0; 1]) {
                 Err(FatFsError::NotFound) => {
                     return Some(if vol.write_file(path, data).is_ok() {
-                        "Saved new TAKE##.WAV. F3 for files."
+                        if cfg!(feature = "workstation-release") {
+                            "Saved new TAKE##.WAV."
+                        } else {
+                            "Saved new TAKE##.WAV. F3 for files."
+                        }
                     } else {
                         "WAV write failed. Check free space."
                     })

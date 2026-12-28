@@ -22,17 +22,39 @@
 
 extern crate alloc;
 
+#[cfg(all(
+    feature = "workstation-release",
+    any(feature = "hardware", feature = "snp-qemu")
+))]
+compile_error!("workstation-release requires --no-default-features without router features");
+
+#[cfg(all(target_os = "uefi", feature = "workstation-release"))]
+mod workstation_inventory {
+    #[used]
+    #[no_mangle]
+    #[link_section = ".sbom"]
+    static WORKSTATION_SBOM: [u8; include_bytes!(env!("WS_SBOM")).len()] =
+        *include_bytes!(env!("WS_SBOM"));
+    #[used]
+    #[no_mangle]
+    #[link_section = ".sbomsig"]
+    static WORKSTATION_SIGNATURE: [u8; include_bytes!(env!("WS_SIGNATURE")).len()] =
+        *include_bytes!(env!("WS_SIGNATURE"));
+}
+
 #[cfg(all(target_os = "uefi", not(target_arch = "x86_64")))]
 compile_error!("leviathan-efi targets x86_64 UEFI.");
 
 #[cfg(all(
     any(target_os = "uefi", feature = "host-check"),
-    feature = "snp-qemu",
+    any(feature = "snp-qemu", feature = "l14"),
     not(feature = "hardware")
 ))]
 pub mod snp_qemu_boot {
     #[cfg(feature = "l14")]
     mod laptop;
+    #[cfg(feature = "workstation-release")]
+    mod memory;
     const LAPTOP: bool = cfg!(feature = "l14");
     use core::ffi::c_void;
     use core::fmt::{self, Write};
@@ -131,7 +153,7 @@ pub mod snp_qemu_boot {
             *mut u64,
             *mut *mut c_void,
         ) -> EfiStatus,
-        unmap: usize,
+        unmap: unsafe extern "win64" fn(*mut Self, *mut c_void) -> EfiStatus,
         allocate_buffer: unsafe extern "win64" fn(
             *mut Self,
             u32,
@@ -140,8 +162,8 @@ pub mod snp_qemu_boot {
             *mut *mut c_void,
             u64,
         ) -> EfiStatus,
-        free_buffer: usize,
-        flush: usize,
+        free_buffer: unsafe extern "win64" fn(*mut Self, usize, *mut c_void) -> EfiStatus,
+        flush: unsafe extern "win64" fn(*mut Self) -> EfiStatus,
         get_location: unsafe extern "win64" fn(
             *mut Self,
             *mut usize,
@@ -150,6 +172,8 @@ pub mod snp_qemu_boot {
             *mut usize,
         ) -> EfiStatus,
         attributes: unsafe extern "win64" fn(*mut Self, u32, u64, *mut u64) -> EfiStatus,
+        get_bar_attributes:
+            unsafe extern "win64" fn(*mut Self, u8, *mut u64, *mut *mut c_void) -> EfiStatus,
     }
 
     #[repr(C)]
@@ -248,6 +272,8 @@ pub mod snp_qemu_boot {
     #[cfg(target_os = "uefi")]
     #[panic_handler]
     fn panic(info: &PanicInfo<'_>) -> ! {
+        #[cfg(feature = "l14")]
+        laptop::panic_stop();
         let mut com1 = Com1Serial;
         let _ = writeln!(com1, "\n[LEV-EFI] PANIC: {}", info);
         loop {
@@ -314,23 +340,27 @@ pub mod snp_qemu_boot {
                 HEAP_PAGES,
                 &mut heap_phys,
             ) != EFI_SUCCESS
-                || (bs.allocate_pages)(
-                    EFI_ALLOCATE_ANY_PAGES,
-                    EFI_LOADER_DATA,
-                    HDA_DMA_PAGES,
-                    &mut hda_dma_phys,
-                ) != EFI_SUCCESS
-                || (bs.allocate_pages)(
-                    EFI_ALLOCATE_ANY_PAGES,
-                    EFI_LOADER_DATA,
-                    2,
-                    &mut snp_tx_pages,
-                ) != EFI_SUCCESS
+                || !LAPTOP
+                    && (bs.allocate_pages)(
+                        EFI_ALLOCATE_ANY_PAGES,
+                        EFI_LOADER_DATA,
+                        HDA_DMA_PAGES,
+                        &mut hda_dma_phys,
+                    ) != EFI_SUCCESS
+                || !LAPTOP
+                    && (bs.allocate_pages)(
+                        EFI_ALLOCATE_ANY_PAGES,
+                        EFI_LOADER_DATA,
+                        2,
+                        &mut snp_tx_pages,
+                    ) != EFI_SUCCESS
             {
                 sink.log(format_args!("[LEV-EFI] FAIL AllocatePages"));
                 return 2;
             }
             QEMU_HEAP.init(heap_phys as usize, HEAP_PAGES * PAGE_SIZE);
+            #[cfg(feature = "workstation-release")]
+            memory::report(bs, heap_phys, &mut sink);
         }
 
         #[cfg(feature = "l14")]
@@ -349,7 +379,7 @@ pub mod snp_qemu_boot {
         #[cfg(feature = "l14")]
         if LAPTOP {
             if let (Some(fb), Some(vol)) = (gop_fb, uefi_vol_opt.as_mut()) {
-                unsafe { laptop::run(system_table, &mut sink, fb, vol) }
+                unsafe { laptop::run(image_handle, system_table, &mut sink, fb, vol) }
             } else {
                 sink.log(format_args!("USB missing linear GOP or boot filesystem"));
                 return EFI_ERROR | 3;
@@ -970,7 +1000,7 @@ pub mod snp_qemu_boot {
         bs: &rnet_efi::uefi_ffi::EfiBootServices,
         sink: &mut Sink,
         require_nic: bool,
-    ) -> Option<(u64, HdaPciScanReport, [EfiHandle; 2], usize, *mut EfiPciIo)> {
+    ) -> Option<(u64, HdaPciScanReport, [EfiHandle; 2], usize, EfiHandle)> {
         let locate_buf_fn: unsafe extern "win64" fn(
             u32,
             *const EfiGuid,
@@ -1002,9 +1032,9 @@ pub mod snp_qemu_boot {
         }
         let handles = unsafe { slice::from_raw_parts(list, count.min(4096)) };
         let mut hda_scan = HdaPciScanReport::empty();
-        // `(prio, pci_io_ptr, bdf, id_dw, sub_cls, bar0_phys)` — picks analog Intel PCH / AMD FCH
+        // `(prio, pci_io_ptr, bdf, id_dw, sub_cls, bar0_phys, handle)` — picks analog Intel PCH / AMD FCH
         // `0403` controllers ahead of GPU HDMI/DP `0403` functions (`1002`/`10de`) and `0401` SST.
-        let mut best_hda: Option<(u8, *mut EfiPciIo, PciBdf, u32, u8, u64)> = None;
+        let mut best_hda: Option<(u8, *mut EfiPciIo, PciBdf, u32, u8, u64, EfiHandle)> = None;
         let mut preferred_nics = [null_mut(); 2];
         let mut nic_n = 0usize;
         let mut fallback_pci_nics = [null_mut(); 4];
@@ -1065,15 +1095,17 @@ pub mod snp_qemu_boot {
                 };
                 let mut bar0_lo = 0u32;
                 let mut bar0_hi = 0u32;
-                let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x10, 1, &mut bar0_lo) };
-                let bar = if (bar0_lo & 0x1) == 0 {
-                    if ((bar0_lo >> 1) & 0x3) == 0x2 {
-                        let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x14, 1, &mut bar0_hi) };
-                    }
-                    ((bar0_hi as u64) << 32) | ((bar0_lo & 0xffff_fff0) as u64)
-                } else {
-                    0u64
-                };
+                if unsafe { ((*pci).pci_read)(pci, 2, 0x10, 1, &mut bar0_lo) } != EFI_SUCCESS
+                    || bar0_lo & 3 != 0
+                {
+                    continue;
+                }
+                if bar0_lo & 4 != 0
+                    && unsafe { ((*pci).pci_read)(pci, 2, 0x14, 1, &mut bar0_hi) } != EFI_SUCCESS
+                {
+                    continue;
+                }
+                let bar = ((bar0_hi as u64) << 32) | ((bar0_lo & 0xffff_fff0) as u64);
                 hda_scan.record_candidate(HdaPciCandidate {
                     bdf,
                     vendor_id,
@@ -1090,12 +1122,12 @@ pub mod snp_qemu_boot {
                     None => true,
                 };
                 if beats_current && bar != 0 {
-                    best_hda = Some((prio, pci, bdf, id_dw, sub_cls, bar));
+                    best_hda = Some((prio, pci, bdf, id_dw, sub_cls, bar, h));
                 }
             }
         }
         let hda_bar0 = match best_hda {
-            Some((prio, pci, bdf, id_dw, sub_cls, bar)) => {
+            Some((prio, pci, bdf, id_dw, sub_cls, bar, handle)) => {
                 hda_scan.mark_selected(bdf, bar);
                 if !LAPTOP {
                     let mut cmd_sts = 0u32;
@@ -1111,7 +1143,7 @@ pub mod snp_qemu_boot {
                     bar,
                     prio
                 ));
-                Some((bar, pci))
+                Some((bar, handle))
             }
             None => None,
         };
@@ -1128,8 +1160,8 @@ pub mod snp_qemu_boot {
             let _ = free_pool_fn(list.cast());
         }
         match hda_bar0 {
-            Some((b, pci)) if nic_n >= 1 || !require_nic => {
-                Some((b, hda_scan, preferred_nics, nic_n, pci))
+            Some((b, handle)) if nic_n >= 1 || !require_nic => {
+                Some((b, hda_scan, preferred_nics, nic_n, handle))
             }
             _ => None,
         }
@@ -1312,7 +1344,7 @@ pub mod snp_qemu_boot {
         }
         let is_diag = tag_slice == b"ARRNET-DIAG-1";
         let is_live = tag_slice == b"LEVIATHAN-LIVE-1";
-        if !is_diag && !is_live {
+        if !is_live && (!is_diag || LAPTOP) {
             unsafe {
                 let _ = ((*root).close)(root);
             }

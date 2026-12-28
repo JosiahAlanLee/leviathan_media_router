@@ -231,7 +231,10 @@ pub fn is_protected_boot_path(canonical_path: &str) -> bool {
         || p.eq_ignore_ascii_case("/EFI/BOOT")
         || p.eq_ignore_ascii_case("/EFI/BOOT/BOOTX64.EFI")
         || p.eq_ignore_ascii_case("/RNET.TAG")
-        || p.eq_ignore_ascii_case("/LEV0001.TXT")
+        || (p.len() == 12
+            && p.as_bytes()[..4].eq_ignore_ascii_case(b"/LEV")
+            && p.as_bytes()[4..8].iter().all(u8::is_ascii_digit)
+            && p.as_bytes()[8..].eq_ignore_ascii_case(b".TXT"))
 }
 
 /// Returns `true` if `name` has a replayable workstation script extension

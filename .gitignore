@@ -1,2 +1,7 @@
 /target/
 __pycache__/
+
+# Local signing material must stay outside the checkout.
+*.key
+*.pfx
+*.p12

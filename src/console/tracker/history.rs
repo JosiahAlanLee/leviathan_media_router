@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Reversible tracker edits. Captures only fields the editor changes, never
+//! synthesized audio, transport state, disk contents or recorder buffers.
+use super::*;
+use alloc::collections::VecDeque;
+use core::mem::swap;
+
+const LIMIT: usize = 32;
+// A bank clear costs sixteen pattern buffers. Bound retained bulk data
+// separately so a long session still leaves room for the 24 MiB recorder.
+const PATTERN_LIMIT: usize = 32;
+
+#[derive(Debug)]
+pub(super) struct PatternData {
+    notes: Vec<NoteCell>,
+    automation: Vec<AutomationRow>,
+    rate: PlaybackRate,
+    swing: f32,
+}
+
+impl PatternData {
+    pub(super) fn capture(p: &leviathan_core::Pattern) -> Self {
+        let mut notes = Vec::with_capacity(p.lanes.len() * 16);
+        for lane in &p.lanes {
+            notes.extend_from_slice(&lane[..16]);
+        }
+        Self {
+            notes,
+            automation: p.automation[..16].to_vec(),
+            rate: p.rate,
+            swing: p.swing,
+        }
+    }
+
+    pub(super) fn paste(&self, p: &mut leviathan_core::Pattern) {
+        for (lane, notes) in p.lanes.iter_mut().zip(self.notes.chunks_exact(16)) {
+            lane[..16].copy_from_slice(notes);
+        }
+        p.automation[..16].copy_from_slice(&self.automation);
+        p.rate = self.rate;
+        p.swing = self.swing;
+    }
+
+    fn matches(&self, p: &leviathan_core::Pattern) -> bool {
+        self.rate == p.rate
+            && self.swing == p.swing
+            && self.automation == p.automation[..16]
+            && p.lanes
+                .iter()
+                .zip(self.notes.chunks_exact(16))
+                .all(|(lane, notes)| &lane[..16] == notes)
+    }
+
+    fn exchange(&mut self, p: &mut leviathan_core::Pattern) {
+        for (lane, notes) in p.lanes.iter_mut().zip(self.notes.chunks_exact_mut(16)) {
+            lane[..16].swap_with_slice(notes);
+        }
+        p.automation[..16].swap_with_slice(&mut self.automation);
+        swap(&mut self.rate, &mut p.rate);
+        swap(&mut self.swing, &mut p.swing);
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Value {
+    Note(NoteCell),
+    Block(block::Block),
+    Timing(PlaybackRate, f32),
+    Level(i32),
+    Audible(bool),
+    Tempo(u32),
+    Order(Vec<u8>),
+    Patterns {
+        first: usize,
+        data: Vec<PatternData>,
+        order: Option<Vec<u8>>,
+    },
+}
+
+type Cursor = (usize, usize, usize);
+
+impl Value {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Block(_) => 1,
+            Self::Patterns { data, .. } => data.len(),
+            _ => 0,
+        }
+    }
+
+    fn changed(&self, d: &Dsp, (p, l, r): Cursor) -> bool {
+        let pat = &d.patterns[p];
+        match self {
+            Self::Block(b) => b.changed(pat),
+            Self::Note(n) => *n != pat.lanes[l][r],
+            Self::Timing(rate, swing) => *rate != pat.rate || *swing != pat.swing,
+            Self::Level(v) => *v != d.lane_snapshot(l).unwrap().level_millis,
+            Self::Audible(v) => *v != (d.audible_mask() & (1 << l) != 0),
+            Self::Tempo(v) => *v != d.bpm_tenths(),
+            Self::Order(v) => v != d.order(),
+            Self::Patterns { first, data, order } => {
+                order.as_deref().is_some_and(|o| o != d.order())
+                    || data
+                        .iter()
+                        .zip(&d.patterns[*first..])
+                        .any(|(old, pat)| !old.matches(pat))
+            }
+        }
+    }
+
+    fn exchange(&mut self, d: &mut Dsp, (p, l, r): Cursor) {
+        fn exchange_order(d: &mut Dsp, saved: &mut Vec<u8>) {
+            let current = d.order().to_vec();
+            d.set_chain_entries(saved);
+            *saved = current;
+        }
+        match self {
+            Self::Block(b) => b.exchange(&mut d.patterns[p]),
+            Self::Note(n) => swap(n, &mut d.patterns[p].lanes[l][r]),
+            Self::Timing(rate, swing) => {
+                swap(rate, &mut d.patterns[p].rate);
+                swap(swing, &mut d.patterns[p].swing);
+                d.player.invalidate_pattern_timing(p);
+            }
+            Self::Level(v) => {
+                let old = d.lane_snapshot(l).unwrap().level_millis;
+                d.set_lane_level_millis(l, *v);
+                *v = old;
+            }
+            Self::Audible(v) => {
+                let old = d.audible_mask() & (1 << l) != 0;
+                d.set_lane_audible(l, *v);
+                *v = old;
+            }
+            Self::Tempo(v) => {
+                let old = d.bpm_tenths();
+                d.set_bpm_tenths(*v);
+                *v = old;
+            }
+            Self::Order(saved) => exchange_order(d, saved),
+            Self::Patterns { first, data, order } => {
+                if let Some(saved) = order {
+                    d.set_playing(false);
+                    exchange_order(d, saved);
+                }
+                for (i, old) in data.iter_mut().enumerate() {
+                    old.exchange(&mut d.patterns[*first + i]);
+                    d.player.invalidate_pattern_timing(*first + i);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Edit {
+    before: Cursor,
+    after: Cursor,
+    value: Value,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct History {
+    edits: VecDeque<Edit>,
+    // Entries before this position contain the old value, the rest contain redo values.
+    position: usize,
+}
+
+impl History {
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.position, self.edits.len() - self.position)
+    }
+}
+
+impl Editor {
+    fn cursor(&self) -> Cursor {
+        (self.pat, self.lane, self.row)
+    }
+
+    pub(super) fn before_edit(&self, key: ConsoleKey, d: &Dsp) -> Option<Value> {
+        let (p, l, r) = self.cursor();
+        let pat = &d.patterns[p];
+        Some(match key {
+            F7 => Value::Audible(d.audible_mask() & (1 << l) != 0),
+            F10 if self.clipboard.is_none() => return None,
+            F8 | F10 | F12 => {
+                let all = key == F12;
+                let range = if all { 0..BOOT_PATTERN_COUNT } else { p..p + 1 };
+                Value::Patterns {
+                    first: range.start,
+                    data: d.patterns[range].iter().map(PatternData::capture).collect(),
+                    order: all.then(|| d.order().to_vec()),
+                }
+            }
+            Char(b'i' | b'o') => Value::Tempo(d.bpm_tenths()),
+            Char(b'-' | b'=') if matches!(self.field, 4 | 5) => Value::Timing(pat.rate, pat.swing),
+            Char(b'-' | b'=') if self.field == 6 => {
+                Value::Level(d.lane_snapshot(l).unwrap().level_millis)
+            }
+            Delete | Backspace | Char(b'9' | b'-' | b'=') => Value::Note(pat.lanes[l][r]),
+            Char(ch) if NOTES.contains(&ch) => Value::Note(pat.lanes[l][r]),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn remember(&mut self, d: &Dsp, before: Cursor, value: Value) {
+        if !value.changed(d, before) {
+            return;
+        }
+        let after = self.cursor();
+        let h = &mut self.history;
+        h.edits.truncate(h.position);
+        let mut weight = value.weight() + h.edits.iter().map(|e| e.value.weight()).sum::<usize>();
+        while h.edits.len() >= LIMIT || weight > PATTERN_LIMIT {
+            weight -= h.edits.pop_front().unwrap().value.weight();
+        }
+        h.edits.push_back(Edit {
+            before,
+            after,
+            value,
+        });
+        h.position = h.edits.len();
+    }
+
+    pub(super) fn history_step(&mut self, d: &mut Dsp, redo: bool) {
+        let h = &mut self.history;
+        let index = if redo {
+            h.position
+        } else {
+            h.position.wrapping_sub(1)
+        };
+        let Some(edit) = h.edits.get_mut(index) else {
+            self.msg = if redo {
+                "Nothing to redo"
+            } else {
+                "Nothing to undo"
+            };
+            return;
+        };
+        edit.value.exchange(d, edit.before);
+        h.position = index + usize::from(redo);
+        (self.pat, self.lane, self.row) = if redo { edit.after } else { edit.before };
+        self.msg = if redo { "Redone" } else { "Undone" };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fat_fs::MemFatVolume;
+    const UNDO: ConsoleKey = Char(b'a');
+    const REDO: ConsoleKey = Char(b'f');
+
+    struct Session {
+        editor: Editor,
+        dsp: Dsp,
+        disk: MemFatVolume,
+        console: WorkstationConsole,
+    }
+
+    impl Session {
+        fn new() -> Self {
+            let mut s = Self {
+                editor: Editor::default(),
+                dsp: Dsp::new_boot_demo(),
+                disk: MemFatVolume::new(),
+                console: WorkstationConsole::new(None),
+            };
+            s.press(&[F3]);
+            s
+        }
+
+        fn press(&mut self, keys: &[ConsoleKey]) {
+            for &key in keys {
+                assert!(self
+                    .editor
+                    .input(key, &mut self.dsp, &mut self.disk, &mut self.console));
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_selection_cut_paste_and_history() {
+        let mut s = Session::new();
+        s.press(&[
+            F12,
+            F12,
+            Char(b'z'),
+            Char(b'x'),
+            Home,
+            Char(b']'),
+            Char(b'='),
+            Right,
+            Down,
+            Char(b'1'),
+            Up,
+            Left,
+        ]);
+        let n = s.dsp.patterns[0].lanes[0][0];
+        assert!(n.lock.has_param(1));
+        let area = s.editor.selection().unwrap();
+        assert_eq!((area.width, area.height), (2, 2));
+        // Selecting at the grid edge must not wrap to the opposite corner.
+        s.press(&[Left, Up, Backspace]);
+        assert!(!s.dsp.patterns[0].lanes[0][0].active);
+        s.press(&[UNDO]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][0], n);
+        s.press(&[REDO, PageDown, Right, Down, F10]);
+        assert_eq!(s.dsp.patterns[1].lanes[1][1], n);
+        assert_eq!(s.dsp.patterns[1].lanes[1][2].midi, 62);
+        s.press(&[Char(b'/'), Char(b'-')]);
+        assert_eq!(s.dsp.patterns[1].lanes[1][1], NoteCell { midi: 71, ..n });
+        assert_eq!(s.dsp.patterns[1].lanes[2][1], NoteCell::default());
+        s.press(&[UNDO, UNDO, UNDO]);
+        assert!(!s.dsp.patterns[1].lanes[1][1].active);
+        s.press(&[REDO, REDO, REDO]);
+        assert_eq!(s.dsp.patterns[1].lanes[1][1], NoteCell { midi: 71, ..n });
+    }
+
+    #[test]
+    fn block_range_failures_are_atomic() {
+        let mut s = Session::new();
+        s.press(&[F12, F12, Char(b'z'), Char(b'x'), Home]);
+        s.dsp.patterns[0].lanes[0][1].midi = 127;
+        let old = PatternData::capture(&s.dsp.patterns[0]);
+        let counts = s.editor.history.counts();
+        s.press(&[Char(b'1'), Down, Right, Char(b'='), Char(b'/')]);
+        assert!(old.matches(&s.dsp.patterns[0]));
+        s.press(&[F9, End, F10, Home, Left, F10]);
+        assert!(old.matches(&s.dsp.patterns[0]));
+        assert_eq!(s.editor.history.counts(), counts);
+        s.dsp.patterns[0].lanes[0][1].midi = 0;
+        s.press(&[Right, Char(b'1'), Down, Char(b','), Char(b'-'), Escape]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][0].midi, 60);
+        assert_eq!(s.editor.history.counts(), counts);
+        assert!(s.editor.visible() && s.editor.selection().is_none());
+    }
+
+    #[test]
+    fn block_paste_overlaps_and_preserves_automation() {
+        let mut s = Session::new();
+        s.press(&[F12, F12, Char(b'z'), Char(b'x'), Char(b'c'), Home]);
+        s.dsp.patterns[0].automation[1].byte_word = 42;
+        s.dsp.patterns[0].swing = 0.65;
+        s.press(&[Char(b'1'), Down, F9, Down, F10]);
+        let p = &s.dsp.patterns[0];
+        assert_eq!(p.lanes[0][1].midi, 60);
+        assert_eq!(p.lanes[0][2].midi, 62);
+        assert_eq!(p.automation[1].byte_word, 42);
+        assert_eq!(p.swing, 0.65);
+        s.press(&[Delete, Right, F10]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][1], NoteCell::default());
+        assert_eq!(s.dsp.patterns[0].lanes[1][1].midi, 60);
+        s.press(&[Escape, F9, PageDown, F10]);
+        assert_eq!(s.dsp.patterns[1].automation[1].byte_word, 42);
+        assert_eq!(s.dsp.patterns[1].swing, 0.65);
+    }
+
+    #[test]
+    fn branch_and_score_boundaries() {
+        let mut s = Session::new();
+        s.press(&[F12, F12, Right, Char(b'z'), Char(b'x'), Char(b'A')]);
+        assert_eq!(s.editor.cursor(), (0, 1, 1));
+        assert!(!s.dsp.patterns[0].lanes[1][1].active);
+        // Empty delete, failed load, navigation, copy and save preserve redo.
+        s.press(&[Delete, F4, F4, PageDown, F9, F2, Char(b'F')]);
+        assert_eq!(s.editor.cursor(), (0, 1, 2));
+        assert_eq!(s.dsp.patterns[0].lanes[1][1].midi, 62);
+        s.press(&[UNDO, Char(b'c'), REDO]);
+        assert_eq!(s.editor.msg, "Nothing to redo");
+        assert_eq!(s.dsp.patterns[0].lanes[1][1].midi, 64);
+        s.press(&[F4, F4, UNDO]);
+        assert_eq!(s.editor.history.counts(), (0, 0));
+        assert!(!s.dsp.patterns[0].lanes[1][1].active);
+        assert!(s.dsp.patterns[0].lanes[1][0].active);
+    }
+
+    #[test]
+    fn bank_clear_order_clipboard_and_timing() {
+        let mut s = Session::new();
+        let order = s.dsp.order().to_vec();
+        s.press(&[F11, Delete, UNDO, REDO, Enter]);
+        assert_eq!(s.dsp.order(), [10, 15]);
+        s.press(&[UNDO]);
+        assert_eq!(s.dsp.order(), order);
+        s.press(&[REDO, PageDown, F9]);
+        let clip = PatternData::capture(&s.dsp.patterns[1]);
+        let original = PatternData::capture(&s.dsp.patterns[2]);
+        s.press(&[PageDown, F10]);
+        assert!(clip.matches(&s.dsp.patterns[2]));
+        s.press(&[UNDO, F9, REDO]);
+        assert!(clip.matches(&s.dsp.patterns[2]));
+        s.press(&[UNDO]);
+        assert!(original.matches(&s.dsp.patterns[2]));
+        s.press(&[REDO, F8, F8, UNDO]);
+        assert!(clip.matches(&s.dsp.patterns[2]));
+        let bank: Vec<_> = s.dsp.patterns.iter().map(PatternData::capture).collect();
+        s.press(&[F12, F12, UNDO]);
+        assert_eq!(s.dsp.order(), [10, 15]);
+        assert!(!s.dsp.playing());
+        assert!(bank
+            .iter()
+            .zip(s.dsp.patterns.iter())
+            .all(|(saved, p)| saved.matches(p)));
+        s.press(&[REDO]);
+        assert_eq!(s.dsp.order(), [0]);
+        assert!(!s.dsp.patterns[2].lanes.iter().flatten().any(|n| n.active));
+    }
+
+    #[test]
+    fn parameter_and_live_edits() {
+        let mut s = Session::new();
+        let bpm = s.dsp.bpm_tenths();
+        let audible = s.dsp.audible_mask();
+        let level = s.dsp.lane_snapshot(0).unwrap().level_millis;
+        let before = PatternData::capture(&s.dsp.patterns[0]);
+        s.press(&[
+            F5,
+            Char(b'-'),
+            Tab,
+            Char(b'-'),
+            Tab,
+            Char(b'-'),
+            Tab,
+            Char(b'='),
+            Tab,
+            Char(b'='),
+            Tab,
+            Char(b'='),
+            Tab,
+            Char(b'-'),
+            F7,
+            Enter,
+            Char(b'9'),
+            Char(b'7'),
+            Enter,
+        ]);
+        let after = PatternData::capture(&s.dsp.patterns[0]);
+        let count = s.editor.history.counts().0;
+        assert!(count >= 7);
+        s.press(&[UNDO; 10]);
+        assert!(before.matches(&s.dsp.patterns[0]));
+        assert_eq!(s.dsp.bpm_tenths(), bpm);
+        assert_eq!(s.dsp.audible_mask(), audible);
+        assert_eq!(s.dsp.lane_snapshot(0).unwrap().level_millis, level);
+        s.press(&[REDO; 10]);
+        assert_eq!(s.editor.history.counts(), (count, 0));
+        assert!(after.matches(&s.dsp.patterns[0]));
+        assert_eq!(s.dsp.bpm_tenths(), 970);
+        assert_ne!(s.dsp.audible_mask(), audible);
+        assert_ne!(s.dsp.lane_snapshot(0).unwrap().level_millis, level);
+        assert!(s.dsp.playing());
+    }
+
+    #[test]
+    fn edit_and_pattern_caps() {
+        let mut s = Session::new();
+        let start = s.dsp.bpm_tenths();
+        s.press(&[Char(b'o'); LIMIT + 1]);
+        s.press(&[UNDO; LIMIT + 1]);
+        assert_eq!(s.editor.history.counts(), (0, LIMIT));
+        assert_eq!(s.dsp.bpm_tenths(), start + 10);
+        for _ in 0..4 {
+            s.press(&[Char(b'x'), F12, F12]);
+        }
+        let retained: usize = s
+            .editor
+            .history
+            .edits
+            .iter()
+            .map(|e| e.value.weight())
+            .sum();
+        assert_eq!(retained, PATTERN_LIMIT);
+        s.press(&[UNDO]);
+        assert!(s.dsp.patterns[0].lanes[0][0].active);
+    }
+}

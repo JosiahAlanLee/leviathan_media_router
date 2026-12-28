@@ -24,9 +24,15 @@ Install virt-firmware (Ubuntu package python3-virt-firmware), QEMU x86, 4 MiB OV
 bash scripts/test_secure_boot.sh
 ```
 
-Each run creates a test directory under the private build outputs. The script provisions temporary platform and exchange certificates, discards their private keys and puts only the tracker signing certificate in the image trust database. It boots three copies using Q35 with SMM, protected flash and separate copies of the same enrolled variables.
+Each run creates a test directory under the private build outputs. The script provisions temporary platform and exchange certificates, discards their private keys and puts only the tracker signing certificate in the image trust database. The baseline test boots three copies using Q35 with SMM, protected flash and separate copies of the same enrolled variables.
 
 - The signed image must start from USB, initialize audio, render music and shut down through the UI.
 - The original unsigned executable and a copy changed after signing must both fail signature verification and receive a USB-specific firmware denial without creating a tracker log.
 
 Inspect enrollment.txt, the serial traces and signed.log in the printed evidence directory. The VMs use emulated HDA with no host audio output. No physical hardware compatibility or public trust is implied.
+
+The workstation-release suite adds manual cutout, overload, missing-codec and unsupported-controller cases. See [offline HDA ownership and DMA shutdown](offline-dma.md).
+
+The development key checks require Python 3.11+, OpenSSL 3, an owner-only directory and owner-only regular files with one link. Keep both db.key and db.pem in the private directory restricted. The [release custody rehearsal](release-custody.md) uses separate public certificates and external approvals.
+
+See [final packaging and strict runtime verification](final-packaging.md) for the memory protection tests and firmware prerequisites.

@@ -106,23 +106,33 @@ bash scripts/workstation.sh
 
 The launcher boots without networking and creates a persistent `workstation.img` in `$XDG_DATA_HOME/leviathan-efi` (default `~/.local/share/leviathan-efi`). Rebuilding leaves that disk and its installed firmware alone. Pass an existing raw image as the first argument to open another disk. Close the guest before copying or editing its disk externally.
 
-**First song.** Press F3, then F12 twice for an empty grid. Enter Z, X, C and B. Press F5 to loop it. Use F3 to return to the shell and type `BPM 100` or `LANE 0 MACHINE fm4`. Return to the grid with F3. Every change is live.
+**First song.** Press F3, then F12 twice for an empty grid. Enter Z, X, C and B. Press F5 to loop it. Press Enter, type `100`, then press Enter again to change the tempo. Use F3 to return to the shell and type `LANE 0 MACHINE fm4`. Return to the grid with F3. Every change is live.
 
 | Tracker keys | Action |
 | --- | --- |
 | Arrows, Home, End, Page Up/Down | Move between lanes and rows, jump to the top or bottom, change pattern |
 | Z S X D C V G B H N J M and Q 2 W 3 E R 5 T 6 Y 7 U | Two chromatic octaves from C4 |
 | Comma / slash, 0, period | Lower / raise octave, cycle advance through 1/2/4/8/0, skip ahead |
+| A / F | Undo / redo a grid edit. The numbers next to the shortcuts show how many steps are available. |
+| I / O | Slow down / speed up by 1 BPM, including during playback |
+| Enter | Type 20–300 BPM with up to one decimal place. Enter applies, Escape cancels, Backspace corrects and Delete clears the entry. F2 saves tempo with the score. |
 | Delete / Backspace | Clear cell / clear and advance |
 | Tab, minus / equals | Select and decrease / increase velocity, gate, chance, sound lock, swing, playback rate or lane level |
 | [ and ], 9 | Select a named sound parameter, clear that lock on this step. Gold asterisks mark locked notes. Velocities display in hex. |
 | Space, F5, F6, F7 | Pause/resume, loop pattern, follow and play order once, mute lane |
-| F9 / F10 | Copy / paste all eight lanes with pattern timing and ByteBus automation |
+| 1, arrows, Home / End | Start a block and extend it in either direction. Press 1 or Escape to deselect. |
+| F9 / F10 | Copy the selection or, without one, the whole pattern. Paste the last copy. |
+| Backspace / Delete in a block | Cut / clear the selection. Clearing keeps the clipboard. |
+| Minus / equals, comma / slash in a block | Shift active notes down / up by one semitone or one octave |
 | F11 | Edit the order. Delete clears, Backspace trims, 0–F append up to 64 entries. Enter accepts a nonempty order and Escape cancels. The shell uses decimal IDs. |
 | F8 twice / F12 twice | Clear this pattern / all patterns and order. Both retain the mixer. |
 | F2 / F4 twice | Save score / load latest valid score, stopped |
 | P / Escape during recording | Play the order into a stereo WAV / cancel the take |
 | F3 | Switch to the shell and FAT browser. Tab changes pane. |
+
+**Move a phrase.** Press 1, then Right and Down twice to select two lanes by three rows. F9 copies the highlighted cells, including rests, velocities and sound locks. Move to the destination, optionally changing patterns with Page Down. F10 replaces cells from the top left and selects the pasted block. Press equals to raise it a semitone, then Escape to resume note entry. If a paste would run off the grid or a pitch would leave MIDI 0–127, the entire edit is cancelled. Block operations leave pattern timing and ByteBus automation alone. Whole-pattern copies include both. Each block edit is one undo step.
+
+**Undo and redo.** A and F work from the grid. In the order editor they still enter pattern IDs. Accepting an order or tempo, pasting, clearing a pattern or clearing the whole bank counts as one edit. Notes, locks, timing, lane levels and mutes are reversible too. Undoing or redoing a bank clear leaves playback stopped. Moving, copying and saving keep redo available. A new edit discards the redo branch. F2 saves the current score, and a successful load starts a fresh history. History stays in RAM for up to 32 edits or 32 stored patterns, whichever fills first. Each block edit uses one pattern slot. A bank clear uses 16 stored patterns.
 
 Each volume holds one tracker project. The grid's F2 alternates between `SCOREA.LVT` and `SCOREB.LVT` and checks readback. F4 checks the version, CRC and contents, then recovers the newest valid generation. LVT1 stores sixteen 16-row patterns, the order, tempo, fill, ByteBus words, mixer, lane patches and all eight per-step sound locks. Gate, swing and lock values use whole percentages. Shell F2 still saves `LIVE.CFG`, a control snapshot for the router and mixer. Use tracker F2 to preserve music. Only use trusted boot media. Loaded config scripts can issue instrument commands including routing changes.
 
@@ -192,6 +202,25 @@ python3 scripts/vm_media_router.py --accel kvm --canvas-test
 ```
 
 The test drives the rendered board with simulated clicks, a drag and state changes. It verifies guest replies, checks that muting all eight lanes silences the WAV and that audio returns, and saves `target/uefi/test/canvas.png`. The strict timing check still fails on any underrun or missed deadline. Use `--smoke` for a functional check only.
+
+## Restricted workstation release candidate
+
+The `workstation-release` build boots directly into the tracker with the monitor at 0%. Keep headphones disconnected during diagnosis. F3 requests power off. F10 confirms within five seconds and any other key cancels. Outside the prompt F10 pastes. Finish or cancel recording and order editing before shutdown. Escape cancels order editing or recording and otherwise stops following the playhead. Save first with F2. F4 twice restores a score, F5 loops, Space toggles transport and P records a stereo take before monitor gain. Backslash cuts monitor audio until reboot.
+
+The firmware uses the boot volume for its marker, silent-start option, numbered logs, two score slots and numbered WAV takes. The session rejects other filenames and directory operations. There is no shell, configuration script execution, manual pin routing, diagnostic tone, or network setup in the release UI. The shared Rust crates still include router and networking dependencies. The release build disables default features and rejects simultaneous SNP or hardware features.
+
+Use the [private signing prerequisites](docs/private-secure-boot.md), Python 3.11+, Git checkouts of the sibling dependencies at the [pinned revisions](scripts/workstation_pins.json), rust-src and rust-docs. Initialize the development key once before building. Use the following steps in a trusted checkout.
+
+```sh
+cargo test --locked --no-default-features --features host-check,workstation-release
+RUSTC_BOOTSTRAP=1 bash scripts/build_uefi.sh workstation-release
+bash scripts/sign_efi.sh sign workstation-release
+bash scripts/test_secure_boot.sh workstation-release
+```
+
+The build embeds an SPDX 2.3 development inventory in a read-only `.sbom` section and a detached CMS signature in `.sbomsig`. The signing and test scripts verify the embedded inventory against the local development certificate. The inventory binds the [build inputs and license notices](docs/workstation-provenance.md) to the rebuilt runtime components. This format and its provisional identity metadata have not been approved for Microsoft submission.
+
+The privately signed USB ZIP and VM image are under `target/uefi/private-workstation-release/`. The top-level build ZIP has no EFI signature. Only the disposable firmware stores in the test trust the development certificate. The VM verifies a score save, non-silent recording with muted monitoring, shutdown, and firmware rejection of unsigned and altered copies. Use the original l14-sse2 profile for development controls.
 
 ## Source map
 

@@ -340,9 +340,11 @@ impl WorkstationConsole {
             log_count: 0,
             log_scroll: 0,
         };
-        console.push_log_line(
+        if !cfg!(feature = "workstation-release") {
+            console.push_log_line(
             "LEVIATHAN-EFI WORKSTATION READY  [TAB: Shell/Files | F3: Tracker | F2: Save LIVE.CFG]",
         );
+        }
         console
     }
 
@@ -533,11 +535,20 @@ impl WorkstationConsole {
         jack_open: bool,
     ) {
         let mut line = StackStr::<120>::new();
+        let power = if cfg!(feature = "workstation-release") {
+            "F3 F10 off"
+        } else {
+            "F3 F10 F10 off"
+        };
         if audio {
-            let mode = match route {
-                None => "K check",
-                Some(false) => "K/L check [K]",
-                Some(true) => "K/L check [L]",
+            let mode = if cfg!(feature = "workstation-release") {
+                "WORKSTATION"
+            } else {
+                match route {
+                    None => "K check",
+                    Some(false) => "K/L check [K]",
+                    Some(true) => "K/L check [L]",
+                }
             };
             let state = if gain == 0 {
                 "MUTED"
@@ -548,17 +559,14 @@ impl WorkstationConsole {
             } else {
                 ""
             };
-            let _=write!(line,"HDA 48k  Monitor {gain:3}%  {mode} {state}   ; lower  ' raise   BACKSLASH cut audio   F3 F10 F10 off");
+            let _=write!(line,"HDA 48k  Monitor {gain:3}%  {mode} {state}   ; lower  ' raise   BACKSLASH cut audio   {power}");
         } else if muted {
             let _ = write!(
                 line,
-                "AUDIO CUT   Silent until reboot   See LEV log   F3 then F10 twice powers off"
+                "AUDIO CUT   Silent until reboot   See LEV log   {power}"
             );
         } else {
-            let _ = write!(
-                line,
-                "EFI   USB    SILENT EDIT   See LEV log    F3 then F10 twice powers off"
-            );
+            let _ = write!(line, "EFI   USB    SILENT EDIT   See LEV log    {power}");
         }
         self.put_str(24, 1, 115, line.as_str(), COL_FG_WARN, COL_BG_DARK);
     }
@@ -2156,6 +2164,7 @@ fn put_pixel_mmio(fb: GopFbInfo, x: u32, y: u32, raw_pixel: u32) {
     }
 }
 
+#[derive(Debug)]
 struct StackStr<const N: usize> {
     buf: [u8; N],
     len: usize,

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
+mod block;
+mod history;
 use super::*;
 use crate::dsp_engine::{BareMetalDspEngine as Dsp, BOOT_PATTERN_COUNT};
-use crate::router::PatternLaunchMode;
+use crate::router::{parse_bpm_tenths, PatternLaunchMode, MAX_BPM_TENTHS, MIN_BPM_TENTHS};
 use alloc::vec::Vec;
+use history::{History, PatternData, Value};
 use leviathan_core::{AutomationRow, NoteCell, PlaybackRate, MAX_CHAIN_ENTRIES};
 use leviathan_dsp::MACHINE_SPECS;
 use ConsoleKey::*;
@@ -24,8 +27,15 @@ const RATES: [PlaybackRate; 6] = [
     PlaybackRate::EightX,
 ];
 
+#[derive(Debug)]
+enum Clip {
+    Pattern(PatternData),
+    Block(block::Block),
+}
+
 #[derive(Debug, Default)]
 pub struct Editor {
+    history: History,
     rec: crate::recorder::Recorder,
     open: bool,
     follow: bool,
@@ -37,10 +47,11 @@ pub struct Editor {
     param: usize,
     step: usize,
     copied: Option<usize>,
-    clipboard: Vec<NoteCell>,
-    automation: Vec<AutomationRow>,
-    timing: Option<(PlaybackRate, f32)>,
+    anchor: Option<(usize, usize)>,
+    clipboard: Option<Clip>,
     order: Option<Vec<u8>>,
+    // One extra byte makes overlong input invalid instead of silently accepting a prefix.
+    tempo: Option<StackStr<6>>,
     confirm: Option<ConsoleKey>,
     msg: &'static str,
 }
@@ -51,6 +62,7 @@ impl Editor {
         self.open = true;
         self.msg = match d.load_tracker(vol) {
             Ok(()) => {
+                self.history = History::default();
                 self.pat = d.order()[0] as usize;
                 "Score restored from USB. F6 plays song."
             }
@@ -61,6 +73,21 @@ impl Editor {
     pub fn cancel_confirmation(&mut self) {
         self.confirm = None;
     }
+    #[cfg(feature = "workstation-release")]
+    pub fn power_prompt(&mut self, c: &mut WorkstationConsole, armed: bool) {
+        self.confirm = None;
+        self.msg = if armed {
+            "Power off without saving? F10 confirms. Any other key cancels."
+        } else {
+            ""
+        };
+        c.ui_dirty = true;
+    }
+    #[cfg(feature = "workstation-release")]
+    pub fn can_power_off(&self) -> bool {
+        !self.rec.active() && self.order.is_none() && self.tempo.is_none()
+    }
+
     pub fn visible(&self) -> bool {
         self.open
     }
@@ -79,10 +106,20 @@ impl Editor {
             }
             return true;
         }
+        #[cfg(feature = "workstation-release")]
+        if key == F3 {
+            self.open = true;
+            self.confirm = None;
+            c.ui_dirty = true;
+            return true;
+        }
+        #[cfg(not(feature = "workstation-release"))]
         if key == F3 {
             self.open = !self.open;
             self.follow = false;
             self.order = None;
+            self.tempo = None;
+            self.anchor = None;
             self.confirm = None;
             c.confirm_delete = false;
             c.ui_dirty = true;
@@ -100,7 +137,34 @@ impl Editor {
             other => other,
         };
         self.msg = "";
-        if self.follow && !matches!(key, F1 | F2 | F7 | Char(b' ')) {
+        if let Some(entry) = &mut self.tempo {
+            match key {
+                Escape => self.tempo = None,
+                Backspace => entry.len = entry.len.saturating_sub(1),
+                Delete => entry.clear(),
+                Char(ch @ (b'0'..=b'9' | b'.')) => {
+                    let _ = entry.write_char(char::from(ch));
+                }
+                Enter => {
+                    let previous = d.bpm_tenths();
+                    let raw = entry.as_str();
+                    let precise = raw.split_once('.').is_none_or(|(_, frac)| frac.len() == 1);
+                    if raw.len() <= 5
+                        && precise
+                        && parse_bpm_tenths(raw).is_some_and(|v| d.set_bpm_tenths(v))
+                    {
+                        self.tempo = None;
+                        self.remember(d, (self.pat, self.lane, self.row), Value::Tempo(previous));
+                        self.msg = "Tempo set";
+                    } else {
+                        self.msg = "Use 20 to 300 BPM with at most one decimal place.";
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.follow && !matches!(key, F1 | F2 | F7 | Enter | Char(b' ' | b'i' | b'o')) {
             self.follow = false;
         }
         if let Some(order) = &mut self.order {
@@ -110,9 +174,13 @@ impl Editor {
                     order.pop();
                 }
                 Delete => order.clear(),
-                Enter if d.set_chain_entries(order) => {
-                    self.order = None;
-                    self.msg = "Order set. F6 plays the song from the start."
+                Enter if !order.is_empty() => {
+                    let previous = d.order().to_vec();
+                    if d.set_chain_entries(order) {
+                        self.order = None;
+                        self.remember(d, (self.pat, self.lane, self.row), Value::Order(previous));
+                        self.msg = "Order set. F6 plays the song from the start.";
+                    }
                 }
                 Char(ch) if order.len() < MAX_CHAIN_ENTRIES => {
                     if let Some(id) = (ch as char).to_digit(16) {
@@ -137,9 +205,16 @@ impl Editor {
             };
             return true;
         }
+        if self.block_key(key, d) {
+            return true;
+        }
         let (p, l, r) = (self.pat, self.lane, self.row);
+        let previous = self.before_edit(key, d);
         let cell = &mut d.patterns[p].lanes[l][r];
         match key {
+            #[cfg(feature = "workstation-release")]
+            Escape => self.follow = false,
+            #[cfg(not(feature = "workstation-release"))]
             Escape => {
                 self.open = false;
                 if vol.available() {
@@ -169,6 +244,7 @@ impl Editor {
             }
             F4 => match d.load_tracker(vol) {
                 Ok(()) => {
+                    self.history = History::default();
                     self.pat = d.order()[0] as usize;
                     self.lane = 0;
                     self.row = 0;
@@ -234,43 +310,32 @@ impl Editor {
             }
 
             F9 => {
-                let pat = &d.patterns[p];
-
-                self.clipboard.clear();
-
-                for lane in &pat.lanes {
-                    self.clipboard.extend_from_slice(&lane[..16]);
-                }
-
-                self.automation = pat.automation[..16].to_vec();
-
-                self.timing = Some((pat.rate, pat.swing));
-
+                self.clipboard = Some(Clip::Pattern(PatternData::capture(&d.patterns[p])));
                 self.copied = Some(p);
-
-                self.msg = "Pattern copied"
+                self.msg = "Pattern copied";
             }
-
             F10 => {
-                if let Some((rate, swing)) = self.timing {
-                    let pat = &mut d.patterns[p];
-
-                    for (lane, src) in pat.lanes.iter_mut().zip(self.clipboard.chunks_exact(16)) {
-                        lane[..16].copy_from_slice(src)
-                    }
-
-                    pat.automation[..16].copy_from_slice(&self.automation);
-
-                    pat.rate = rate;
-                    pat.swing = swing;
-
+                if let Some(Clip::Pattern(clip)) = &self.clipboard {
+                    clip.paste(&mut d.patterns[p]);
                     d.player.invalidate_pattern_timing(p);
-
-                    self.msg = "Pattern pasted"
+                    self.msg = "Pattern pasted";
+                } else {
+                    self.msg = "Clipboard empty";
                 }
             }
 
+            Char(b'a' | b'f') => self.history_step(d, key == Char(b'f')),
             F11 => self.order = Some(d.order().to_vec()),
+            Enter => self.tempo = Some(StackStr::new()),
+            Char(b'i' | b'o') => {
+                let bpm = d.bpm_tenths();
+                let next = if key == Char(b'i') {
+                    bpm - 10
+                } else {
+                    bpm + 10
+                };
+                d.set_bpm_tenths(next.clamp(MIN_BPM_TENTHS, MAX_BPM_TENTHS));
+            }
             Char(b' ') => d.set_playing(!d.score_snapshot().playing),
             Char(b',') => self.octave = (self.octave - 1).max(-4),
             Char(b'/') => self.octave = (self.octave + 1).min(4),
@@ -351,6 +416,9 @@ impl Editor {
             _ => {}
         }
 
+        if let Some(value) = previous {
+            self.remember(d, (p, l, r), value);
+        }
         true
     }
 
@@ -425,6 +493,66 @@ impl Editor {
                 id
             );
         }
+        let selection = self.selection();
+        if let Some(entry) = &self.tempo {
+            c.fill_row_bg(2, COL_BG_SELECT);
+            text!(
+                2,
+                1,
+                gold,
+                COL_BG_SELECT,
+                "BPM {}_    20.0 - 300.0    Enter apply    Esc cancel    Del reset",
+                entry.as_str()
+            );
+        } else if self.order.is_none() && !self.rec.active() {
+            let (undo, redo) = self.history.counts();
+            if let Some(area) = selection {
+                text!(
+                    2,
+                    1,
+                    gold,
+                    dark,
+                    "BLOCK  {} lanes x {} rows    Esc cancel",
+                    area.width,
+                    area.height
+                );
+            } else {
+                text!(
+                    2,
+                    1,
+                    grey,
+                    dark,
+                    "1 Block    I/O BPM -/+    Enter set tempo"
+                );
+            }
+            if let Some(Clip::Block(clip)) = &self.clipboard {
+                text!(
+                    2,
+                    69,
+                    accent,
+                    dark,
+                    "F10 Paste {}x{}",
+                    clip.area.width,
+                    clip.area.height
+                );
+            }
+            text!(
+                2,
+                44,
+                if undo > 0 { accent } else { grey },
+                dark,
+                "A Undo {:02}",
+                undo
+            );
+            text!(
+                2,
+                56,
+                if redo > 0 { gold } else { grey },
+                dark,
+                "F Redo {:02}",
+                redo
+            );
+        }
         let width = ((c.cols.saturating_sub(4)) / 8).clamp(7, 14);
         for lane in 0..8 {
             let st = d.lane_snapshot(lane).unwrap();
@@ -448,7 +576,11 @@ impl Editor {
             for r in 0..16 {
                 let n = p.lanes[lane][r];
                 let running = s.playing && s.active_pattern == self.pat && r == play;
-                let bg = if r == self.row && lane == self.lane {
+                let selected = selection.is_some_and(|area| area.contains(lane, r));
+                let corner = selected && r == self.row && lane == self.lane;
+                let bg = if corner {
+                    gold
+                } else if selected || (r == self.row && lane == self.lane) {
                     COL_BG_SELECT
                 } else if running {
                     COL_BG_HEADER
@@ -462,7 +594,7 @@ impl Editor {
                         4 + r,
                         0,
                         if running { green } else { grey },
-                        bg,
+                        dark,
                         "{}{:02}",
                         if running { ">" } else { " " },
                         r
@@ -470,7 +602,9 @@ impl Editor {
                 }
                 c.put_span_bg(4 + r, col, width - 1, bg);
                 if n.active {
-                    let fg = if n.lock.mask != 0 {
+                    let fg = if corner {
+                        dark
+                    } else if n.lock.mask != 0 {
                         gold
                     } else if running {
                         green
@@ -490,10 +624,17 @@ impl Editor {
                         if n.lock.mask != 0 { "*" } else { " " }
                     );
                     if width >= 13 {
-                        text!(4 + r, col + 7, grey, bg, " {:03}%", n.probability);
+                        text!(
+                            4 + r,
+                            col + 7,
+                            if corner { dark } else { grey },
+                            bg,
+                            " {:03}%",
+                            n.probability
+                        );
                     }
                 } else {
-                    text!(4 + r, col, grey, bg, "---");
+                    text!(4 + r, col, if corner { dark } else { grey }, bg, "---");
                 }
             }
         }
@@ -535,9 +676,29 @@ impl Editor {
             }
         );
         text!(23,1,accent,dark,"OCT {}    STEP {}    LANE {} / {}    ROW {:02}     CLIP {}     NOTES + HEX VELOCITY    * LOCK",4+self.octave,[1,2,4,8,0][self.step],self.lane,lane.machine_slug,self.row,self.copied.map_or('-',|i|b"0123456789ABCDEF"[i] as char));
-        text!(25,1,main,dark,"Z S X D C V G B H N J M   /   Q 2 W 3 E R 5 T 6 Y 7 U      , / octave     0 step     . skip");
-        text!(26,1,main,dark,"Arrows move   PgUp/Dn pattern   Tab field   - = change   [ ] lock slot   9 unlock   Del erase");
+        if selection.is_some() {
+            text!(
+                25,
+                1,
+                main,
+                dark,
+                "Arrows resize    F9 copy    Backspace cut    F10 paste    Del clear"
+            );
+            text!(26,1,accent,dark,"- / =  down / up a semitone      , / slash  down / up an octave      1 or Esc exit");
+        } else {
+            text!(25,1,main,dark,"Z S X D C V G B H N J M   /   Q 2 W 3 E R 5 T 6 Y 7 U      , / octave     0 step     . skip");
+            text!(26,1,main,dark,"Arrows move   PgUp/Dn pattern   Tab field   - = change   [ ] lock slot   9 unlock   Del erase");
+        }
         text!(27,1,main,dark,"Space run/pause    F5 loop    F6 play song once    F7 mute    F9 copy   F10 paste    F11 order");
+        #[cfg(feature = "workstation-release")]
+        text!(
+            28,
+            1,
+            accent,
+            dark,
+            "F2 save song   F4 load   F3 power   F8 clear pattern   F12 clear bank   P record WAV"
+        );
+        #[cfg(not(feature = "workstation-release"))]
         text!(
             28,
             1,
@@ -552,6 +713,114 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::fat_fs::MemFatVolume;
+
+    #[cfg(feature = "workstation-release")]
+    #[test]
+    fn tracker_only_navigation() {
+        let mut c = WorkstationConsole::new(None);
+        let mut ed = Editor::default();
+        let mut d = Dsp::new_boot_demo();
+        let mut disk = MemFatVolume::new();
+        ed.start_workstation(&mut d, &mut disk);
+        for k in [F3, Escape, F11, Escape, F2, F4, F4] {
+            assert!(ed.input(k, &mut d, &mut disk, &mut c));
+            assert!(ed.visible());
+            assert_eq!(ed.can_power_off(), k != F11);
+        }
+        assert_eq!(ed.msg, "Score restored. F6 to play.");
+    }
+
+    #[test]
+    fn live_tempo_and_save() {
+        let mut c = WorkstationConsole::new(None);
+        let mut ed = Editor::default();
+        let mut d = Dsp::new_boot_demo();
+        let mut disk = MemFatVolume::new();
+        for key in [
+            F3,
+            F6,
+            Enter,
+            Char(b'1'),
+            Char(b'2'),
+            Char(b'8'),
+            Char(b'.'),
+            Char(b'5'),
+            Enter,
+            Char(b'O'),
+        ] {
+            assert!(ed.input(key, &mut d, &mut disk, &mut c));
+        }
+        assert_eq!(d.bpm_tenths(), 1295);
+        assert!(d.playing() && ed.follow);
+        assert_eq!((ed.row, ed.lane, ed.step), (0, 0, 0));
+        for key in [Char(b'i'), Char(b' '), F2, Char(b'o'), F4, F4] {
+            ed.input(key, &mut d, &mut disk, &mut c);
+        }
+        assert_eq!(d.bpm_tenths(), 1285);
+        assert!(!d.playing());
+        ed.draw(&mut c, &d, AudioTiming::default());
+        let mut buf = [0; MAX_GRID_COLS];
+        c.copy_back_row_ascii(0, &mut buf);
+        assert!(buf.windows(9).any(|w| w == b"BPM 128.5"));
+    }
+
+    #[test]
+    fn tempo_entry_is_modal_and_bounded() {
+        let mut c = WorkstationConsole::new(None);
+        let mut ed = Editor::default();
+        let mut d = Dsp::new_boot_demo();
+        let mut disk = MemFatVolume::new();
+        let original = d.bpm_tenths();
+        let mut press = |ed: &mut Editor, d: &mut Dsp, key| {
+            assert!(ed.input(key, d, &mut disk, &mut c));
+        };
+        press(&mut ed, &mut d, F3);
+        for invalid in ["", "19.9", "300.1", "12..3", "99.99", "120.00"] {
+            press(&mut ed, &mut d, Enter);
+            for ch in invalid.bytes() {
+                press(&mut ed, &mut d, Char(ch));
+            }
+            for k in [Enter, Char(b'o'), F12, F12] {
+                press(&mut ed, &mut d, k);
+            }
+            assert!(ed.tempo.is_some());
+            #[cfg(feature = "workstation-release")]
+            assert!(!ed.can_power_off());
+            press(&mut ed, &mut d, Escape);
+            assert_eq!(d.bpm_tenths(), original);
+        }
+        for key in [
+            Enter,
+            Char(b'9'),
+            Delete,
+            Char(b'2'),
+            Char(b'1'),
+            Backspace,
+            Char(b'0'),
+            Enter,
+            Char(b'i'),
+        ] {
+            press(&mut ed, &mut d, key);
+        }
+        assert_eq!(d.bpm_tenths(), MIN_BPM_TENTHS);
+        for key in [
+            Enter,
+            Char(b'3'),
+            Char(b'0'),
+            Char(b'0'),
+            Enter,
+            Char(b'o'),
+            F11,
+            Delete,
+            Char(b'1'),
+            Enter,
+        ] {
+            press(&mut ed, &mut d, key);
+        }
+        assert_eq!(d.bpm_tenths(), MAX_BPM_TENTHS);
+        assert_eq!(d.order(), [1]);
+        assert!(ed.tempo.is_none());
+    }
 
     #[test]
     fn keyboard_round_trip() {
