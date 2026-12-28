@@ -8,7 +8,7 @@ A bootable Rust instrument that plays a tracker pattern bank and responds to con
 
 ## What plays
 
-Four 16-row patterns are initialized in place on the firmware heap (`0`: 1x four-on-the-floor drive at 124.0 BPM, `1`: 1x swung broken electro, `2`: 0.5x half-time dub sub, `3`: 2x double-time acid rush). On boot, a kick keeps time under an eighth-note ByteBus pulse, syncopated four-operator FM bass and an Otis Twin drone. The test peer sends `0xA5` to the ByteBus voice. The register published by the tracker stays local, so the two endpoints can influence each other without echoing every received word back.
+The first four of sixteen 16-row patterns are populated in place on the firmware heap (`0`: 1x four-on-the-floor drive at 124.0 BPM, `1`: 1x swung broken electro, `2`: 0.5x half-time dub sub, `3`: 2x double-time acid rush). On boot, a kick keeps time under an eighth-note ByteBus pulse, syncopated four-operator FM bass and an Otis Twin drone. The test peer sends `0xA5` to the ByteBus voice. The register published by the tracker stays local, so the two endpoints can influence each other without echoing every received word back.
 
 | Link | Test peer | Firmware | Job |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@ Commands are newline-framed (`\n` or `\r\n`, stream-reassembled up to 256 bytes 
 - `STATUS` / `STAT` / `HELP` — Single-line status record (`bpm`, `pat`, `lanes_mask`, `routes`, `xfab`, HDA `AudioTiming`, and `ReclaimingArenaAllocator` `ArenaStats`) or command summary.
 - `ROUTES` / `ROUTE SET <ctrl0|synth1> <src_ip:port> <s_id> <ctrl0|synth1> <dst_ip:port> <d_id> <id|inv|and:MASK|xor:MASK>` / `ROUTE DEL <ctrl0|synth1> <dst_ip:port> <d_id>` / `ROUTE CLEAR` — Inspect, upsert (with fresh egress session entropy), delete, or clear entries in the 8-slot ByteBus Studio forwarding matrix.
 - `BPM <20.0..300.0>` — Phase-continuously update Score `SampleClock` BPM and `SynthRack` tempo-synced echo.
-- `PATTERN [QUEUE] <0..3>` / `PATTERN NOW <0..3>` / `PATTERN CHAIN` / `CHAIN <p0,p1,...>` — Quantized bar-boundary launch, immediate row-0 jump, or 64-entry chain reprogramming.
+- `PATTERN [QUEUE] <0..15>` / `PATTERN NOW <0..15>` / `PATTERN CHAIN` / `CHAIN <p0,p1,...>` — Quantized bar-boundary launch, immediate row-0 jump, or 64-entry chain reprogramming.
 - `PLAY` / `STOP` / `RESET` / `FILL <ON|OFF>` / `RX <ON|OFF>` — Score transport, fill gate condition, and remote `BBL1` synthesis modulation toggle.
 - `LANES` / `MACHINES` / `LANE <0..7> [GET]` — Inspect all 8 lane strips, all 38 `MachineKind` slugs (`0:kick` .. `37:prism`), or a single lane.
 - `LANE <0..7> MACHINE <slug_or_id>` — Hot-swap a lane across all 38 calibrated `SynthRack` engines by slug (`kick`, `fm4`, `acid`, `bbus`, `otis2`, `esq1`, `gendyn`, `prism`, `droid_neural`, ...), PascalCase name, or ID (`0..37`).
@@ -95,6 +95,44 @@ The driver requests 64 frames every 1.33 ms and queues 16 periods, about 21.33 m
 
 The [driver](src/hda.rs) acknowledges codec responses with controller interrupts masked. Reading time for the network loop preserves the elapsed interval used to detect a full DMA ring wrap. Early health replies and non-silent WAV data alone can miss a buffer repeating while synthesis falls behind.
 
+### Standalone EFI tracker
+
+This workstation runs in the **live-qemu** boot-services image. It uses the EFI keyboard, graphics output and the boot volume. The separate post-ExitBootServices hardware build has no workstation UI. Install the SDL and PulseAudio QEMU modules for interactive playback (PipeWire-Pulse works as the server). Start with the volume down. The demo starts at boot.
+
+```sh
+bash scripts/build_uefi.sh live-qemu
+bash scripts/workstation.sh
+```
+
+The launcher boots without networking and creates a persistent `workstation.img` in `$XDG_DATA_HOME/leviathan-efi` (default `~/.local/share/leviathan-efi`). Rebuilding leaves that disk and its installed firmware alone. Pass an existing raw image as the first argument to open another disk. Close the guest before copying or editing its disk externally.
+
+**First song.** Press F3, then F12 twice for an empty grid. Enter Z, X, C and B. Press F5 to loop it. Use F3 to return to the shell and type `BPM 100` or `LANE 0 MACHINE fm4`. Return to the grid with F3. Every change is live.
+
+| Tracker keys | Action |
+| --- | --- |
+| Arrows, Home, End, Page Up/Down | Move between lanes and rows, jump to the top or bottom, change pattern |
+| Z S X D C V G B H N J M and Q 2 W 3 E R 5 T 6 Y 7 U | Two chromatic octaves from C4 |
+| Comma / slash, 0, period | Lower / raise octave, cycle advance through 1/2/4/8/0, skip ahead |
+| Delete / Backspace | Clear cell / clear and advance |
+| Tab, minus / equals | Select and decrease / increase velocity, gate, chance, sound lock, swing, playback rate or lane level |
+| [ and ], 9 | Select a named sound parameter, clear that lock on this step. Gold asterisks mark locked notes. Velocities display in hex. |
+| Space, F5, F6, F7 | Pause/resume, loop pattern, follow and play order once, mute lane |
+| F9 / F10 | Copy / paste all eight lanes with pattern timing and ByteBus automation |
+| F11 | Edit the order. Delete clears, Backspace trims, 0–F append up to 64 entries. Enter accepts a nonempty order and Escape cancels. The shell uses decimal IDs. |
+| F8 twice / F12 twice | Clear this pattern / all patterns and order. Both retain the mixer. |
+| F2 / F4 twice | Save score / load latest valid score, stopped |
+| P / Escape during recording | Play the order into a stereo WAV / cancel the take |
+| F3 | Switch to the shell and FAT browser. Tab changes pane. |
+
+Each volume holds one tracker project. The grid's F2 alternates between `SCOREA.LVT` and `SCOREB.LVT` and checks readback. F4 checks the version, CRC and contents, then recovers the newest valid generation. LVT1 stores sixteen 16-row patterns, the order, tempo, fill, ByteBus words, mixer, lane patches and all eight per-step sound locks. Gate, swing and lock values use whole percentages. Shell F2 still saves `LIVE.CFG`, a control snapshot for the router and mixer. Use tracker F2 to preserve music. Only use trusted boot media. Loaded config scripts can issue instrument commands including routing changes.
+
+**Recording.** P captures the synth before HDA, in 64-frame blocks at 48 kHz, 16-bit stereo. It reserves 24 MiB for a take including four seconds of tails. Keep the order under 127 seconds. Longer takes abort without writing. After the tail the firmware pauses control processing to write the next free `TAKE00.WAV` through `TAKE99.WAV`. Wait for confirmation before closing the window. Live monitoring can still underrun. Use mtools on the stopped image to extract a take.
+
+```sh
+mcopy -i "$HOME/.local/share/leviathan-efi/workstation.img@@1048576" ::TAKE00.WAV .
+```
+
+
 ### Play the guest with Symbios Canvas
 
 ![Canvas with all eight mixer lanes](docs/canvas.png)
@@ -121,7 +159,7 @@ The test drives the rendered board with simulated clicks, a drag and state chang
 
 - [Firmware entry points](src/main.rs) run the QEMU and hardware loops.
 - [Router](src/router.rs) connects the network stack to the shared endpoint and services TCP 9480 control commands. Eight optional relay slots support identity, inversion, AND and XOR.
-- [DSP engine](src/dsp_engine.rs) owns the 4-pattern bank, 38-machine `SynthRack` mixer control, synthesis and callback timing.
+- [DSP engine](src/dsp_engine.rs) owns the 16-pattern bank, 38-machine `SynthRack` mixer control, synthesis and callback timing.
 - DMA mappings in Arr-net’s `rnet-efi` and [floating-point setup](src/fpu.rs) support the experimental hardware path.
 
 The hardware profile leaves boot services and attempts direct control of up to two network adapters and one HDA device. It has only been compiled. Device compatibility, DMA isolation and audio performance remain unverified. To compile it locally without writing any physical media, run `bash scripts/build_uefi.sh hardware`.

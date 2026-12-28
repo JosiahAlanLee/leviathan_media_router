@@ -10,6 +10,7 @@
 //! under `150 us` so the `1.333 ms` 48 kHz Intel HDA DMA ring never underruns.
 
 use alloc::boxed::Box;
+pub mod tracker;
 use core::ffi::c_void;
 use core::fmt::{self, Write as FmtWrite};
 use core::ptr::write_volatile;
@@ -96,8 +97,16 @@ pub enum ConsoleKey {
     PageDown,
     F1,
     F2,
+    F3,
+    F4,
     F5,
+    F6,
+    F7,
     F8,
+    F9,
+    F10,
+    F11,
+    F12,
 }
 
 /// Translates a UEFI `EFI_INPUT_KEY` (`scan_code`, `unicode_char`) into [`ConsoleKey`].
@@ -121,7 +130,15 @@ pub const fn decode_efi_key(raw: EfiInputKey) -> Option<ConsoleKey> {
             0x000a => Some(ConsoleKey::PageDown),
             0x000b => Some(ConsoleKey::F1),
             0x000c => Some(ConsoleKey::F2),
+            0x000d => Some(ConsoleKey::F3),
+            0x000e => Some(ConsoleKey::F4),
             0x000f => Some(ConsoleKey::F5),
+            0x0010 => Some(ConsoleKey::F6),
+            0x0011 => Some(ConsoleKey::F7),
+            0x0013 => Some(ConsoleKey::F9),
+            0x0014 => Some(ConsoleKey::F10),
+            0x0015 => Some(ConsoleKey::F11),
+            0x0016 => Some(ConsoleKey::F12),
             0x0012 => Some(ConsoleKey::F8),
             0x0017 => Some(ConsoleKey::Escape),
             _ => None,
@@ -211,6 +228,7 @@ pub struct WorkstationConsole {
 
     cmd_buf: [u8; CMD_CAP],
     cmd_len: usize,
+    confirm_delete: bool,
     cmd_cursor: usize,
     history: [[u8; CMD_CAP]; HISTORY_LEN],
     history_lens: [usize; HISTORY_LEN],
@@ -300,6 +318,7 @@ impl WorkstationConsole {
             browser_scroll: 0,
             cmd_buf: [0u8; CMD_CAP],
             cmd_len: 0,
+            confirm_delete: false,
             cmd_cursor: 0,
             history: [[0u8; CMD_CAP]; HISTORY_LEN],
             history_lens: [0usize; HISTORY_LEN],
@@ -310,7 +329,7 @@ impl WorkstationConsole {
             log_count: 0,
         };
         console.push_log_line(
-            "LEVIATHAN-EFI WORKSTATION READY  [TAB: Shell/Files | F1: Help | F2: Save LIVE.CFG]",
+            "LEVIATHAN-EFI WORKSTATION READY  [TAB: Shell/Files | F3: Tracker | F2: Save LIVE.CFG]",
         );
         console
     }
@@ -435,6 +454,9 @@ impl WorkstationConsole {
         now_us: u64,
     ) {
         self.ui_dirty = true;
+        if !matches!(key, ConsoleKey::Delete | ConsoleKey::F8) {
+            self.confirm_delete = false;
+        }
         match key {
             ConsoleKey::Tab => {
                 self.focus = match self.focus {
@@ -657,6 +679,12 @@ impl WorkstationConsole {
                 }
             }
             ConsoleKey::Delete | ConsoleKey::F8 => {
+                if !self.confirm_delete {
+                    self.confirm_delete = true;
+                    self.push_log_line("Press Delete again to remove the selected file");
+                    return;
+                }
+                self.confirm_delete = false;
                 if let Some(entry) = self.selected_dir_entry() {
                     let mut name_buf = [0u8; 48];
                     let n = entry.name().len().min(name_buf.len());
@@ -1113,6 +1141,13 @@ impl WorkstationConsole {
             }
         };
         let path_s = core::str::from_utf8(&canon[..n]).unwrap_or("/LIVE.CFG");
+        if ["/SCOREA.LVT", "/SCOREB.LVT"]
+            .iter()
+            .any(|p| path_s.eq_ignore_ascii_case(p))
+        {
+            self.push_log_line("ERR reserved tracker slot");
+            return false;
+        }
         let mut snapshot = Box::new(HeapTextBuf::<4096>::new());
         router.format_current_config(score, &mut *snapshot);
 
@@ -1175,6 +1210,13 @@ impl WorkstationConsole {
             }
         };
         let path_s = core::str::from_utf8(&canon[..n]).unwrap_or("/");
+        if ["/SCOREA.LVT", "/SCOREB.LVT"]
+            .iter()
+            .any(|p| path_s.eq_ignore_ascii_case(p))
+        {
+            self.push_log_line("ERR reserved tracker slot");
+            return false;
+        }
         match vol.delete_path(path_s) {
             Ok(()) => {
                 self.reload_browser(vol);
@@ -1228,7 +1270,7 @@ impl WorkstationConsole {
         };
         let _ = write!(
             line,
-            " LEVIATHAN-EFI v0.2 WORKSTATION  F1:Help F2:Save F5:Ref F8:Del TAB:Pane  {}",
+            " LEVIATHAN-EFI v0.2 WORKSTATION  F3:Tracker F2:CFG F5:Ref TAB:Pane  {}",
             focus_badge
         );
         self.put_str(0, 0, cols, line.as_str(), COL_FG_ACCENT, COL_BG_HEADER);

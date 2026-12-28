@@ -17,3 +17,5 @@ pub mod fat_fs;
 pub mod fpu;
 pub mod hda;
 pub mod router;
+
+mod recorder;

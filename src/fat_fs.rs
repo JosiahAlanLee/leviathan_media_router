@@ -122,6 +122,9 @@ impl FatDirEntry {
 /// Abstract FAT32 / boot-partition filesystem interface shared by UEFI firmware
 /// (`UefiFatVolume`) and deterministic host / RAM fallback tests (`MemFatVolume`).
 pub trait FatVolume {
+    fn volatile(&self) -> bool {
+        false
+    }
     fn list_dir(
         &mut self,
         canonical_dir: &str,
@@ -393,7 +396,11 @@ fn encode_ucs2_uefi_path(
         return Err(FatFsError::InvalidPath);
     }
     for (idx, &b) in slice.iter().enumerate() {
-        out[idx] = if b == b'/' { b'\\' as u16 } else { u16::from(b) };
+        out[idx] = if b == b'/' {
+            b'\\' as u16
+        } else {
+            u16::from(b)
+        };
     }
     out[slice.len()] = 0;
     Ok(slice.len())
@@ -407,7 +414,7 @@ unsafe fn query_handle_file_info(
     let buf_ptr = aligned_words.as_mut_ptr().cast::<u8>();
     // SAFETY: Caller supplies an open `EFI_FILE_PROTOCOL` handle and aligned 384-byte buffer.
     let st = unsafe { ((*handle).get_info)(handle, &EFI_FILE_INFO_GUID, &mut sz, buf_ptr) };
-    if st != EFI_SUCCESS || sz < 80 {
+    if st != EFI_SUCCESS || sz < 80 || sz > core::mem::size_of_val(aligned_words) {
         return Err(FatFsError::IoFailure);
     }
     // SAFETY: `sz >= 80` bytes were populated in `aligned_words`.
@@ -438,13 +445,7 @@ impl FatVolume for UefiFatVolume {
         } else {
             // SAFETY: `root` is live; `ucs2` is NUL-terminated.
             let st = unsafe {
-                ((*root).open)(
-                    root,
-                    &mut dir_handle,
-                    ucs2.as_ptr(),
-                    EFI_FILE_MODE_READ,
-                    0,
-                )
+                ((*root).open)(root, &mut dir_handle, ucs2.as_ptr(), EFI_FILE_MODE_READ, 0)
             };
             st == EFI_SUCCESS && !dir_handle.is_null()
         };
@@ -557,7 +558,11 @@ impl FatVolume for UefiFatVolume {
             unsafe {
                 let _ = ((*root).close)(root);
             }
-            return Err(FatFsError::NotFound);
+            return Err(if st == ((1usize << 63) | 14) {
+                FatFsError::NotFound
+            } else {
+                FatFsError::IoFailure
+            });
         }
 
         let mut info_words = [0u64; 48];
@@ -599,7 +604,11 @@ impl FatVolume for UefiFatVolume {
         if is_protected_boot_path(clean) {
             return Err(FatFsError::ProtectedFile);
         }
-        if data.len() > MAX_FILE_READ_BYTES {
+        if data.len() > MAX_FILE_READ_BYTES
+            && !(clean.starts_with("/TAKE")
+                && clean.ends_with(".WAV")
+                && data.len() <= crate::recorder::LIMIT)
+        {
             return Err(FatFsError::TooLarge);
         }
         let mut ucs2 = [0u16; MAX_PATH_BYTES + 2];
@@ -821,6 +830,9 @@ impl MemFatVolume {
 }
 
 impl FatVolume for MemFatVolume {
+    fn volatile(&self) -> bool {
+        true
+    }
     fn list_dir(
         &mut self,
         canonical_dir: &str,
@@ -845,8 +857,7 @@ impl FatVolume for MemFatVolume {
             }
             if let Some((parent, leaf)) = Self::parent_and_leaf(&node.path) {
                 if parent.eq_ignore_ascii_case(clean) && count < MAX_DIR_ENTRIES {
-                    if let Some(entry) =
-                        FatDirEntry::new(leaf, node.is_dir, node.data.len() as u64)
+                    if let Some(entry) = FatDirEntry::new(leaf, node.is_dir, node.data.len() as u64)
                     {
                         out[count] = entry;
                         count += 1;
@@ -886,7 +897,11 @@ impl FatVolume for MemFatVolume {
         if is_protected_boot_path(clean) {
             return Err(FatFsError::ProtectedFile);
         }
-        if data.len() > MAX_FILE_READ_BYTES {
+        if data.len() > MAX_FILE_READ_BYTES
+            && !(clean.starts_with("/TAKE")
+                && clean.ends_with(".WAV")
+                && data.len() <= crate::recorder::LIMIT)
+        {
             return Err(FatFsError::TooLarge);
         }
         let (parent, _) = match Self::parent_and_leaf(clean) {
@@ -1013,7 +1028,8 @@ mod tests {
             Err(FatFsError::ProtectedFile)
         );
 
-        vol.write_file("/Z_PATCH.CFG", b"BPM 140.0\nPLAY\n").unwrap();
+        vol.write_file("/Z_PATCH.CFG", b"BPM 140.0\nPLAY\n")
+            .unwrap();
         vol.mkdir("/SETS").unwrap();
         vol.write_file("/A_NOTE.TXT", b"hello").unwrap();
 
@@ -1035,10 +1051,7 @@ mod tests {
 
         // Non-empty directory deletion is rejected until child is deleted.
         vol.write_file("/SETS/CLUB.CFG", b"BPM 128\n").unwrap();
-        assert_eq!(
-            vol.delete_path("/SETS"),
-            Err(FatFsError::DirectoryNotEmpty)
-        );
+        assert_eq!(vol.delete_path("/SETS"), Err(FatFsError::DirectoryNotEmpty));
         vol.delete_path("/SETS/CLUB.CFG").unwrap();
         vol.delete_path("/SETS").unwrap();
     }

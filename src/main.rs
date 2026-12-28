@@ -3,7 +3,6 @@
 #![cfg_attr(target_os = "uefi", no_main)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-
 //! Bootable `/EFI/BOOT/BOOTX64.EFI` dual-NIC bare-metal DSP + ByteBus LAN
 //! media-router v0.2.
 //!
@@ -40,9 +39,7 @@ pub mod snp_qemu_boot {
     use core::ptr::{self, null, null_mut};
     use core::slice;
 
-    use leviathan_efi::console::{
-        poll_con_in_key, WorkstationConsole, DEFAULT_DIRTY_CELL_BUDGET,
-    };
+    use leviathan_efi::console::{poll_con_in_key, WorkstationConsole, DEFAULT_DIRTY_CELL_BUDGET};
     use leviathan_efi::dsp_engine::BareMetalDspEngine;
     use leviathan_efi::fat_fs::{
         EfiFileProtocol, EfiSimpleFileSystemProtocol, FatDirEntry, FatVolume, MemFatVolume,
@@ -450,6 +447,7 @@ pub mod snp_qemu_boot {
         };
 
         let mut console = WorkstationConsole::new(gop_fb);
+        let mut tracker = leviathan_efi::console::tracker::Editor::default();
         console.reload_browser(fat_vol);
 
         if continuous_soak {
@@ -500,6 +498,7 @@ pub mod snp_qemu_boot {
                 8,
                 |pcm_block| {
                     dsp.render_quantum(remote_word, pcm_block, None);
+                    tracker.capture(pcm_block, dsp.playing());
                 },
                 |dur_us| {
                     if dur_n < dur_ring.len() {
@@ -512,6 +511,7 @@ pub mod snp_qemu_boot {
                 dsp.record_quantum_duration_us(d);
             }
 
+            tracker.finish_take(fat_vol);
             // Poll Control Port 0 RX (if present)
             if let (Some(cp), Some(c_eth)) = (ctrl_port_opt, ctrl_eth_opt.as_mut()) {
                 unsafe {
@@ -565,12 +565,7 @@ pub mod snp_qemu_boot {
                             c_eth.tx_ipv4(ipv4_pkt, now_ms, &mut tx_ctrl)
                         {
                             let _ = unsafe {
-                                snp_transmit(
-                                    cp.proto,
-                                    bs,
-                                    cp.tx_page_phys,
-                                    &tx_ctrl[..len],
-                                )
+                                snp_transmit(cp.proto, bs, cp.tx_page_phys, &tx_ctrl[..len])
                             };
                         }
                     }
@@ -591,6 +586,7 @@ pub mod snp_qemu_boot {
             // Non-blocking SimpleTextInput keyboard poll + bounded 128-cell GOP flush
             for _ in 0..4 {
                 match unsafe { poll_con_in_key(con_in) } {
+                    Some(key) if tracker.input(key, &mut dsp, fat_vol, &mut console) => {}
                     Some(key) => console.handle_key(
                         key,
                         &mut router,
@@ -606,15 +602,19 @@ pub mod snp_qemu_boot {
             }
             if gop_fb.is_some() {
                 if console.is_ui_dirty() || now_us.saturating_sub(last_ui_refresh_us) >= 100_000 {
-                    console.refresh_shadow_grid(
-                        &router,
-                        &dsp,
-                        opened_count,
-                        local_word,
-                        timing,
-                        heap_stats,
-                        now_us,
-                    );
+                    if tracker.visible() {
+                        tracker.draw(&mut console, &dsp, timing);
+                    } else {
+                        console.refresh_shadow_grid(
+                            &router,
+                            &dsp,
+                            opened_count,
+                            local_word,
+                            timing,
+                            heap_stats,
+                            now_us,
+                        );
+                    }
                     last_ui_refresh_us = now_us;
                 }
                 let _ = console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET);
@@ -1785,5 +1785,7 @@ pub mod hardware_boot {
 #[cfg(not(target_os = "uefi"))]
 fn main() {
     leviathan_efi::fpu::init_host_or_noop_mxcsr();
-    println!("Build for UEFI with: ./scripts/build_uefi.sh [snp-qemu|soak-qemu|live-qemu|hardware]");
+    println!(
+        "Build for UEFI with: ./scripts/build_uefi.sh [snp-qemu|soak-qemu|live-qemu|hardware]"
+    );
 }
