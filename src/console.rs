@@ -2100,7 +2100,11 @@ impl WorkstationConsole {
         } else {
             (b'?' - 0x20) as usize
         };
-        let glyph = FONT8X8_ASCII[g_idx];
+        let glyph = if cell.ch >= 0x80 {
+            tracker::roll_glyph(cell.ch)
+        } else {
+            FONT8X8_ASCII[g_idx]
+        };
 
         let top_pad = 2 * s;
         for py in 0..top_pad {

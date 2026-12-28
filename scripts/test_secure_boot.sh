@@ -53,7 +53,7 @@ if data.count(marker) != 1:
 Path('modified.efi').write_bytes(data.replace(marker, b'USB TRACKER READX'))
 PY
 modes=(signed unsigned modified)
-if [[ "$profile" == workstation-release ]]; then modes+=(blocks unsupported cutout nocodec stall); fi
+if [[ "$profile" == workstation-release ]]; then modes+=(roll blocks unsupported cutout nocodec stall); fi
 for mode in "${modes[@]}"; do
     controller=intel-hda
     if [[ $mode == unsupported ]]; then controller=ich9-intel-hda; fi
@@ -79,7 +79,21 @@ for mode in "${modes[@]}"; do
       fi
       echo "screendump $mode.ppm"
       sleep .5
-      if [[ $mode == blocks ]]; then
+      if [[ $mode == roll ]]; then
+          # Start in the grid, overwrite the locked note in the roll, then undo in the grid.
+          for key in f12 f12 z home tab minus minus minus bracket_right equal 8 up up 4 8 a f2; do
+              echo "sendkey $key"; sleep .35
+          done
+          # Redo in the roll, add a second lane, then play and switch views live.
+          for key in 8 f home right right up 4 right up up 4 pgdn home z right x pgup home f5; do
+              echo "sendkey $key"; sleep .27
+          done
+          sleep 1
+          echo "screendump piano.ppm"
+          for key in 8 8 spc; do echo "sendkey $key"; sleep .6; done
+          sleep 1
+          for key in f2 f3 f10; do echo "sendkey $key"; sleep .6; done
+      elif [[ $mode == blocks ]]; then
           # Make a phrase with a lock and a rest, then select it backwards.
           for key in f12 f12 z x c home bracket_right equal right v down b up 1 left up up f9 \
               right right down down down down f10 equal slash; do
@@ -139,7 +153,7 @@ for mode in "${modes[@]}"; do
       -device usb-kbd,bus=xhci.0 -audiodev none,id=hda0 -device "$controller" \
       "${codec[@]}" > "$mode.monitor"
     mdir -i "$disk" ::/ > "$mode.dir"
-    if [[ $mode == signed || $mode == blocks || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
+    if [[ $mode == signed || $mode == roll || $mode == blocks || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
         mtype -i "$disk" ::/LEV0001.TXT > "$mode.log"
         grep 'HDA owned BAR0 verified' "$mode.log"
         grep 'HDA teardown idle=true master_off=true flushed=true released=true restored=true closed=true' "$mode.log"
@@ -155,6 +169,32 @@ for mode in "${modes[@]}"; do
             echo "Unexpected hardware access" >&2
             exit 1
         fi
+    elif [[ $mode == roll ]]; then
+        for slot in A B; do
+            mcopy -i "$disk" "::/SCORE$slot.LVT" "roll$slot.lvt"
+        done
+        grep -E 'music_blocks=[1-9]' roll.log
+        python3 - <<'PY'
+from pathlib import Path
+import zlib
+
+def lane(slot, generation, index):
+    data = Path(f"roll{slot}.lvt").read_bytes()
+    if (data[:4] != b"LVT1" or int.from_bytes(data[4:8],"little") != generation
+            or zlib.crc32(data[:-4]) != int.from_bytes(data[-4:],"little")):
+        raise SystemExit("Invalid piano roll save")
+    base = 13 + data[12] + 8 * 41 + 2 + 2 + index * 13
+    return [data[i:i+13] for i in range(base, base + 16*106, 106)]
+
+before, after = lane("A", 1, 0), lane("B", 2, 0)
+def notes(cells):
+    return {i: n[0] & 127 for i, n in enumerate(cells) if n[0] & 128}
+if (notes(before) != {0:60} or notes(after) != {0:62, 2:63, 4:65}
+        or notes(lane("B", 2, 1)) != {0:60, 2:62}
+        or before[0][4] != 2 or before[0][1:] != after[0][1:]):
+    raise SystemExit("Piano roll notes, history or sound lock mismatch")
+print("Verified cross-view undo/redo, two piano roll lanes and preserved sound lock")
+PY
     elif [[ $mode == blocks ]]; then
         for slot in A B; do
             mcopy -i "$disk" "::/SCORE$slot.LVT" "block$slot.lvt"

@@ -280,6 +280,94 @@ mod tests {
     }
 
     #[test]
+    fn piano_roll_shares_history_and_preserves_note_data() {
+        let mut s = Session::new();
+        s.press(&[
+            F12,
+            F12,
+            Char(b'z'),
+            Home,
+            Char(b'='),
+            Tab,
+            Char(b'-'),
+            Tab,
+            Char(b'-'),
+            Char(b']'),
+            Char(b'='),
+        ]);
+        let old = s.dsp.patterns[0].lanes[0][0];
+        let counts = s.editor.history.counts();
+        s.press(&[Char(b'8'), Up, Up]);
+        assert_eq!(s.editor.history.counts(), counts);
+        s.press(&[Char(b'4'), Char(b'8')]);
+        assert_eq!(s.editor.row, 1);
+        let mut expected = old;
+        expected.midi = 62;
+        assert_eq!(s.dsp.patterns[0].lanes[0][0], expected);
+        s.press(&[UNDO]);
+        assert_eq!(s.editor.row, 0);
+        assert_eq!(s.dsp.patterns[0].lanes[0][0], old);
+        s.press(&[Char(b'8'), REDO, Home]);
+        assert_eq!(s.editor.roll.as_ref().unwrap().pitch, 62);
+        s.press(&[F2, Delete, F4, F4]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][0].midi, 62);
+        assert_eq!(s.editor.history.counts(), (0, 0));
+    }
+
+    #[test]
+    fn piano_roll_bounds_lanes_and_block_handoff() {
+        let mut s = Session::new();
+        s.press(&[F12, F12, Char(b'8'), PageUp, Left]);
+        assert_eq!((s.editor.lane, s.editor.row), (7, 15));
+        s.press(&[Up; 130]);
+        s.press(&[Char(b'4')]);
+        assert_eq!(s.dsp.patterns[0].lanes[7][15].midi, 127);
+        assert_eq!(s.editor.row, 0);
+        s.press(&[Down; 130]);
+        s.press(&[PageDown, Char(b'4'), Home]);
+        let note = s.dsp.patterns[0].lanes[0][0];
+        assert!(note.active && note.midi == 0);
+        s.press(&[Char(b'1'), F9, Char(b'8'), Right, F10]);
+        assert!(s.editor.roll.is_none() && s.editor.selection().is_some());
+        assert_eq!(s.dsp.patterns[0].lanes[0][1], note);
+        s.press(&[Char(b'8'), Escape]);
+        assert!(s.editor.visible() && s.editor.selection().is_none());
+    }
+
+    #[test]
+    fn piano_roll_draw_and_transport_use_existing_player() {
+        let mut s = Session::new();
+        s.press(&[
+            F12,
+            F12,
+            Char(b'z'),
+            Home,
+            Right,
+            Char(b'x'),
+            Home,
+            Left,
+            Char(b'8'),
+            F5,
+        ]);
+        assert!(s.dsp.playing());
+        let before = s.editor.history.counts();
+        for width in [64, 100, 116] {
+            s.console.cols = width;
+            s.editor
+                .draw(&mut s.console, &s.dsp, AudioTiming::default());
+            let grid = &s.console.grid.back;
+            assert_eq!(grid[13][7].ch, 0x88);
+            assert_eq!(grid[11][7].ch, 0x8a);
+            assert_eq!(grid[3][6].bg, COL_FG_OK);
+        }
+        s.press(&[Char(b'8')]);
+        assert!(s.dsp.playing());
+        s.press(&[Char(b' ')]);
+        assert!(!s.dsp.playing());
+        assert_eq!(before, s.editor.history.counts());
+    }
+
+    #[test]
     fn reverse_selection_cut_paste_and_history() {
         let mut s = Session::new();
         s.press(&[

@@ -110,6 +110,9 @@ The launcher boots without networking and creates a persistent `workstation.img`
 
 | Tracker keys | Action |
 | --- | --- |
+| 8 | Switch between tracker and piano roll at the same pattern, lane and step. Escape returns from the roll. |
+| Piano roll arrows, Home / End | Move left/right in time, up/down in semitones (MIDI 0–127), jump to the first/last step. Occupied steps focus their pitch. |
+| Piano roll 4, Page Up / Down | Write the cursor pitch and advance, or change lanes. Delete clears the lane step regardless of pitch. |
 | Arrows, Home, End, Page Up/Down | Move between lanes and rows, jump to the top or bottom, change pattern |
 | Z S X D C V G B H N J M and Q 2 W 3 E R 5 T 6 Y 7 U | Two chromatic octaves from C4 |
 | Comma / slash, 0, period | Lower / raise octave, cycle advance through 1/2/4/8/0, skip ahead |
@@ -129,6 +132,8 @@ The launcher boots without networking and creates a persistent `workstation.img`
 | F2 / F4 twice | Save score / load latest valid score, stopped |
 | P / Escape during recording | Play the order into a stereo WAV / cancel the take |
 | F3 | Switch to the shell and FAT browser. Tab changes pane. |
+
+**Piano roll.** Press 8, aim with the arrows and press 4 to place a note. Each of the 16 columns is one tracker step. A lane holds one note per step. Replacing pitch keeps velocity, gate, probability and locks. The gold key marks the cursor, bar width shows gate, thin grey lines show other lanes and green marks playback. The keyboard note keys, Tab and field adjustments, transport, save/load and A/F history work in either view. Use 8 to change patterns in the grid. Starting a block or pasting a block brings up the grid so all affected lanes are visible. Switching views ends a selection and keeps the clipboard.
 
 **Move a phrase.** Press 1, then Right and Down twice to select two lanes by three rows. F9 copies the highlighted cells, including rests, velocities and sound locks. Move to the destination, optionally changing patterns with Page Down. F10 replaces cells from the top left and selects the pasted block. Press equals to raise it a semitone, then Escape to resume note entry. If a paste would run off the grid or a pitch would leave MIDI 0–127, the entire edit is cancelled. Block operations leave pattern timing and ByteBus automation alone. Whole-pattern copies include both. Each block edit is one undo step.
 
