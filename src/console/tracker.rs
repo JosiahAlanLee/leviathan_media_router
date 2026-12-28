@@ -46,6 +46,9 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn cancel_confirmation(&mut self) {
+        self.confirm = None;
+    }
     pub fn visible(&self) -> bool {
         self.open
     }
@@ -516,7 +519,7 @@ impl Editor {
             1,
             accent,
             dark,
-            "F2 save song    F4 load    F3 shell / mixer    F8 clear pattern    F12 blank bank   P record WAV"
+            "F2 save song    F4 load    F3 shell / mixer    F8 clear pattern    F12 clear bank   P record WAV"
         );
     }
 }

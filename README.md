@@ -21,7 +21,7 @@ Only control state travels over the network. The endpoint sends at most 25 updat
 
 ## Runtime TCP 9480 control commands (control link only)
 
-Use the control link only on a trusted network. TCP commands are unauthenticated and can change the running score and routes. The router serves one client at a time. Read replies as a stream. Each command ends with an `OK`, `ERR` or `LEVIATHAN-EFI` line. Lists can span several packets. Slow readers delay later commands while synthesis continues.
+Use the control link only on a trusted network. TCP commands are unauthenticated and can change the running score, routes, network configuration, codec settings and screen state. The router serves one client at a time. Read replies as a stream. Each command ends with an `OK`, `ERR` or `LEVIATHAN-EFI` line. Lists can span several packets. Slow readers delay later commands while synthesis continues.
 
 Commands are newline-framed (`\n` or `\r\n`, stream-reassembled up to 256 bytes per line, pipelining-safe):
 
@@ -132,6 +132,24 @@ Each volume holds one tracker project. The grid's F2 alternates between `SCOREA.
 mcopy -i "$HOME/.local/share/leviathan-efi/workstation.img@@1048576" ::TAKE00.WAV .
 ```
 
+
+### Laptop and stage profiles
+
+Use `NET` in the shell to see the configured addresses. With no adapter, the display reports zero ports and you can still prepare a profile. With one adapter, both peers use `ctrl0`. A second adapter adds `synth1`. This example assumes a private, isolated two-port rig.
+
+```text
+NET ctrl0 10.42.0.2/24 GW NONE PEER 10.42.0.1:9488
+NET synth1 10.43.0.2/24 GW NONE PEER 10.43.0.1:9489
+BLANK TIMEOUT 180
+SAVE /STAGE.CFG
+```
+
+Use `LOAD /STAGE.CFG` to recall the setup. Save to `/AUTORUN.CFG` to apply it at startup on the live workstation. A profile includes the active mixer, tempo, pattern, transport, routes, blank timeout and explicit codec overrides. Keep a separate tracker save for the song. Scripts apply line by line. Check the error count and `NET` after loading, particularly when changing machines. Routes contain explicit addresses. Review `ROUTES` when moving peers to another subnet.
+
+- `NET_CFG`, `NET` and `IFCONFIG` share the same grammar. Use `NET RESET` to restore network defaults. Use `SYNTH_PEER ip:port` on a shared link to set a distinct synthesis endpoint.
+- Send a remote control address change as the last command on that TCP connection. The guest drains its reply on the old address before rebinding and announcing the new IP. Reconnect on port 9480 at the new address. The KVM `--canvas-test` checks the change, ARP announcement, new connection and subsequent controls. Interactive Canvas does not automatically follow an address change.
+- `CODEC PINS` lists discovered outputs. `HDA_DUMP` prints the topology. `CODEC SAVE /HDA.TXT` writes a report locally. `HDA_PIN_MUX <nid> GET` inspects one output. Overrides support `MUX`, `CTL`, `EAPD` and `AMP`. The guest queues changes to discovered pins only and rejects remote `FORCE`. A queue acknowledgment cannot confirm sound at a physical jack. Check pin assignments before reusing any hardware profile.
+- Shell F12 or `BLANK ON` blacks out the framebuffer while playback continues. The first key wakes the screen and cancels pending confirmations. Use `BLANK TIMEOUT OFF` to disable idle blanking. **Tracker F12 twice clears the song bank.** Use F3 to leave the tracker before blanking manually.
 
 ### Play the guest with Symbios Canvas
 

@@ -337,6 +337,11 @@ def run_dual_fabric_exchange() -> ControlStream:
     if args.canvas:
         # Leave the live instrument on its original pattern and mixer.
         return control
+    diag = control.request(b"NET_CFG STATUS\nHDA_DUMP\nBLANK TIMEOUT 45\nBLANK TIMEOUT OFF\n")
+    assert "NET port=ctrl0 ip=192.168.77.2/24" in diag and "OK NET_CFG ports=2" in diag, diag
+    assert "NET port=synth1 ip=192.168.78.2/24" in diag and "OK HDA_DUMP " in diag, diag
+    assert "OK BLANK TIMEOUT timeout_s=45" in diag and "OK BLANK TIMEOUT timeout_s=0" in diag, diag
+    print("PASS dual NET_CFG, HDA topology and blank timeout", flush=True)
     burst = control.request(b"LANES\n" * 4 + b"BPM 152\n")
     assert burst.count("OK LANES count=8") == 4 and len(burst.splitlines()) == 37
     assert burst.splitlines()[-1].startswith("OK BPM bpm=152.0 ")
@@ -382,6 +387,25 @@ def run_dual_fabric_exchange() -> ControlStream:
     assert "bpm=138.5" in status_text and "pat=2" in status_text and "routes=1" in status_text, status_text
     assert "xfab=2" in status_text and "heap_oom=0" in status_text, status_text
     print(f"PASS ControlPort0 TCP :9480 telemetry: {status_text.splitlines()[-1]}", flush=True)
+    if args.canvas_test:
+        # Keep the host and ByteBus peers on the same subnet. Wait for the
+        # announcement on the wire before opening a fresh TCP stream.
+        ack = control.request(b"NET_CFG ctrl0 192.168.77.3/24\n")
+        assert "OK NET_CFG ports=2 ctrl0=192.168.77.3/24" in ack, ack
+        new_ip = bytes((192, 168, 77, 3))
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            frame = recv_eth_frame(ctrl_link.sock)
+            if (frame[:6] == b"\xff" * 6 and frame[12:14] == b"\x08\x06"
+                    and frame[22:32] == ctrl_link.vm_mac + new_ip and frame[38:42] == new_ip):
+                break
+        else:
+            raise TimeoutError("Missing ARP announcement after NET_CFG")
+        ctrl_link.vm_ip = new_ip
+        control = ControlStream(ctrl_link)
+        status = control.request(b"NET\nSTATUS\n")
+        assert "NET port=ctrl0 ip=192.168.77.3/24" in status and "bpm=138.5" in status, status
+        print("PASS live TCP readdress, ARP announcement and Canvas reconnect target", flush=True)
     return control
 
 

@@ -24,7 +24,7 @@ use crate::fat_fs::{
     is_script_filename, resolve_fat_path, FatDirEntry, FatVolume, MAX_DIR_ENTRIES,
     MAX_FILE_READ_BYTES, MAX_PATH_BYTES,
 };
-use crate::router::{DualFabricRouter, ScoreControl};
+use crate::router::{DualFabricRouter, ScoreControl, MAX_BLANK_TIMEOUT_SECS};
 
 /// UEFI `EFI_NOT_READY` (`(1 << 63) | 6`) returned when no keystroke is queued.
 pub const EFI_NOT_READY: EfiStatus = (1usize << 63) | 6;
@@ -37,7 +37,7 @@ pub const DEFAULT_DIRTY_CELL_BUDGET: usize = 128;
 
 const CMD_CAP: usize = 160;
 const HISTORY_LEN: usize = 8;
-const LOG_RING_LINES: usize = 12;
+const LOG_RING_LINES: usize = 32;
 const LOG_LINE_COLS: usize = 114;
 const MAX_SCRIPT_DEPTH: usize = 2;
 
@@ -138,8 +138,8 @@ pub const fn decode_efi_key(raw: EfiInputKey) -> Option<ConsoleKey> {
             0x0013 => Some(ConsoleKey::F9),
             0x0014 => Some(ConsoleKey::F10),
             0x0015 => Some(ConsoleKey::F11),
-            0x0016 => Some(ConsoleKey::F12),
             0x0012 => Some(ConsoleKey::F8),
+            0x0016 => Some(ConsoleKey::F12),
             0x0017 => Some(ConsoleKey::Escape),
             _ => None,
         },
@@ -213,6 +213,10 @@ pub struct WorkstationConsole {
     origin_y: u32,
     palette: [u32; PALETTE_LEN],
     margins_cleared: bool,
+    screen_blanked: bool,
+    blank_clear_y: u32,
+    blank_timeout_secs: u32,
+    last_input_us: u64,
     scan_cursor: usize,
     grid: Box<GridBuffers>,
 
@@ -238,6 +242,7 @@ pub struct WorkstationConsole {
     log_lines: [[u8; LOG_LINE_COLS]; LOG_RING_LINES],
     log_lens: [usize; LOG_RING_LINES],
     log_count: usize,
+    log_scroll: usize,
 }
 
 impl fmt::Debug for WorkstationConsole {
@@ -247,6 +252,8 @@ impl fmt::Debug for WorkstationConsole {
             .field("cols", &self.cols)
             .field("rows", &self.rows)
             .field("focus", &self.focus)
+            .field("screen_blanked", &self.screen_blanked)
+            .field("blank_timeout_secs", &self.blank_timeout_secs)
             .field("cwd", &self.cwd_str())
             .field("dir_count", &self.dir_count)
             .finish()
@@ -303,6 +310,10 @@ impl WorkstationConsole {
             origin_y,
             palette,
             margins_cleared: false,
+            screen_blanked: false,
+            blank_clear_y: 0,
+            blank_timeout_secs: 0,
+            last_input_us: 0,
             scan_cursor: 0,
             grid: Box::new(GridBuffers {
                 front: [[Cell::UNPAINTED; MAX_GRID_COLS]; MAX_GRID_ROWS],
@@ -327,6 +338,7 @@ impl WorkstationConsole {
             log_lines: [[b' '; LOG_LINE_COLS]; LOG_RING_LINES],
             log_lens: [0usize; LOG_RING_LINES],
             log_count: 0,
+            log_scroll: 0,
         };
         console.push_log_line(
             "LEVIATHAN-EFI WORKSTATION READY  [TAB: Shell/Files | F3: Tracker | F2: Save LIVE.CFG]",
@@ -342,6 +354,109 @@ impl WorkstationConsole {
     #[inline]
     pub const fn is_ui_dirty(&self) -> bool {
         self.ui_dirty
+    }
+
+    #[inline]
+    pub const fn is_screen_blanked(&self) -> bool {
+        self.screen_blanked
+    }
+
+    /// Configured idle keyboard timeout in seconds before the GOP screen blanks
+    /// automatically (`0` = disabled).
+    #[inline]
+    pub const fn blank_timeout_secs(&self) -> u32 {
+        self.blank_timeout_secs
+    }
+
+    #[inline]
+    pub const fn last_input_us(&self) -> u64 {
+        self.last_input_us
+    }
+
+    /// Configures the automatic idle screen-blanking timeout (`0` disables; clamped
+    /// to [`MAX_BLANK_TIMEOUT_SECS`]) and resets the idle countdown anchor to `now_us`.
+    pub fn set_blank_timeout_secs(&mut self, secs: u32, now_us: u64) {
+        self.blank_timeout_secs = secs.min(MAX_BLANK_TIMEOUT_SECS);
+        self.last_input_us = now_us;
+        self.ui_dirty = true;
+    }
+
+    /// Applies any pending `BLANK` or `BLANK TIMEOUT` mutations queued in `router`
+    /// (from either `TCP :9480` or `exec_command_line`) and pushes live console blank
+    /// state back to `router`.
+    pub fn sync_from_router(&mut self, router: &mut DualFabricRouter, now_us: u64) {
+        if let Some((secs, armed_us)) = router.take_pending_blank_timeout() {
+            self.blank_timeout_secs = secs.min(MAX_BLANK_TIMEOUT_SECS);
+            self.last_input_us = armed_us.max(now_us);
+            self.ui_dirty = true;
+        }
+        if let Some(target_blank) = router.take_pending_blank_target() {
+            if !target_blank {
+                self.last_input_us = now_us;
+            }
+            self.set_screen_blanked(target_blank);
+        }
+        router.sync_console_blank_state(
+            self.screen_blanked,
+            self.blank_timeout_secs,
+            self.last_input_us,
+        );
+    }
+
+    /// Run before dispatch to either view. A wake key never edits the song.
+    pub fn key_activity(&mut self, router: &mut DualFabricRouter, now_us: u64) -> bool {
+        self.sync_from_router(router, now_us);
+        self.last_input_us = now_us;
+        let wake = self.screen_blanked;
+        if wake {
+            self.confirm_delete = false;
+            self.set_screen_blanked(false);
+            self.push_log_line("OK BLANK screen_wake");
+        }
+        router.sync_console_blank_state(false, self.blank_timeout_secs, now_us);
+        wake
+    }
+
+    /// Polls for remote `TCP :9480` `BLANK` updates and checks whether `blank_timeout_secs`
+    /// has elapsed without keyboard activity, entering bounded-strip GOP blackout when
+    /// idle and returning `true` if auto-blank triggered on this call.
+    pub fn poll_idle_blank(&mut self, router: &mut DualFabricRouter, now_us: u64) -> bool {
+        self.sync_from_router(router, now_us);
+        if !self.screen_blanked && self.blank_timeout_secs > 0 {
+            let limit_us = u64::from(self.blank_timeout_secs).saturating_mul(1_000_000);
+            if now_us.saturating_sub(self.last_input_us) >= limit_us {
+                self.push_log_line("OK BLANK auto_timeout screen_off (press any key to wake)");
+                self.set_screen_blanked(true);
+                router.sync_console_blank_state(true, self.blank_timeout_secs, self.last_input_us);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Enables or disables the GOP LCD screen-saver blackout mode.
+    ///
+    /// Entering blank mode schedules an incremental bounded scanline wipe to
+    /// `#000000` across subsequent [`Self::flush_dirty_to_gop`] calls so PCIe
+    /// VRAM MMIO writes never stall the 48 kHz HDA DMA ring; exiting blank mode
+    /// invalidates the `front` shadow grid so the split-screen TUI repaints cleanly.
+    pub fn set_screen_blanked(&mut self, blanked: bool) {
+        if self.screen_blanked == blanked {
+            return;
+        }
+        self.screen_blanked = blanked;
+        if blanked {
+            self.blank_clear_y = 0;
+        } else {
+            self.margins_cleared = false;
+            self.scan_cursor = 0;
+            for r in 0..MAX_GRID_ROWS {
+                for c in 0..MAX_GRID_COLS {
+                    self.grid.front[r][c] = Cell::UNPAINTED;
+                }
+            }
+            self.ui_dirty = true;
+        }
     }
 
     #[inline]
@@ -403,6 +518,7 @@ impl WorkstationConsole {
             self.log_lens[slot] = n;
             self.log_count = self.log_count.saturating_add(1);
         }
+        self.log_scroll = 0;
         self.ui_dirty = true;
     }
 
@@ -453,11 +569,20 @@ impl WorkstationConsole {
         heap_stats: ArenaStats,
         now_us: u64,
     ) {
+        if self.key_activity(router, now_us) {
+            return;
+        }
         self.ui_dirty = true;
         if !matches!(key, ConsoleKey::Delete | ConsoleKey::F8) {
             self.confirm_delete = false;
         }
         match key {
+            ConsoleKey::F12 => {
+                self.push_log_line("OK BLANK screen_off (press any key to wake)");
+                self.set_screen_blanked(true);
+                router.sync_console_blank_state(true, self.blank_timeout_secs, now_us);
+                return;
+            }
             ConsoleKey::Tab => {
                 self.focus = match self.focus {
                     FocusPane::Shell => FocusPane::Browser,
@@ -467,10 +592,10 @@ impl WorkstationConsole {
             }
             ConsoleKey::F1 => {
                 self.push_log_line(
-                    "KEYS: TAB=Focus UP/DN=Nav ENTER=Run/Open F2=Save LIVE.CFG F5=Refresh F8=Del",
+                    "KEYS: TAB=Focus UP/DN=Nav PGUP/PGDN=Scroll ENTER=Run F2=Save F5=Ref F8=Del F12=Blank",
                 );
                 self.push_log_line(
-                    "SHELL: STATUS BPM PATTERN CHAIN LANE ROUTE LS CD CAT LOAD SAVE MKDIR RM CLEAR",
+                    "SHELL: STATUS NET_CFG CODEC HDA_PIN_MUX BPM PATTERN LANE ROUTE LS CD CAT LOAD SAVE BLANK",
                 );
                 return;
             }
@@ -562,6 +687,15 @@ impl WorkstationConsole {
             }
             ConsoleKey::End => {
                 self.cmd_cursor = self.cmd_len;
+            }
+            ConsoleKey::PageUp => {
+                let stored = self.log_count.min(LOG_RING_LINES);
+                let vis = if self.rows >= 30 { 7 } else { 5 };
+                let max_scroll = stored.saturating_sub(vis);
+                self.log_scroll = (self.log_scroll + 4).min(max_scroll);
+            }
+            ConsoleKey::PageDown => {
+                self.log_scroll = self.log_scroll.saturating_sub(4);
             }
             ConsoleKey::Escape => {
                 self.cmd_len = 0;
@@ -809,7 +943,22 @@ impl WorkstationConsole {
         // Loaded scripts may change the instrument but have no filesystem privileges.
         if depth > 0
             && ![
-                "BPM", "CHAIN", "PATTERN", "LANE", "ROUTE", "RX", "RESET", "FILL", "PLAY", "STOP",
+                "BPM",
+                "CHAIN",
+                "PATTERN",
+                "LANE",
+                "ROUTE",
+                "RX",
+                "RESET",
+                "FILL",
+                "PLAY",
+                "STOP",
+                "NET_CFG",
+                "IFCONFIG",
+                "NET",
+                "BLANK",
+                "HDA_PIN_MUX",
+                "PIN_MUX",
             ]
             .iter()
             .any(|cmd| verb.eq_ignore_ascii_case(cmd))
@@ -820,6 +969,7 @@ impl WorkstationConsole {
         if verb.eq_ignore_ascii_case("CLEAR") || verb.eq_ignore_ascii_case("CLS") {
             self.log_count = 0;
             self.log_lens = [0; LOG_RING_LINES];
+            self.log_scroll = 0;
             return true;
         }
 
@@ -906,7 +1056,55 @@ impl WorkstationConsole {
             }
         }
 
-        let mut reply = Box::new(HeapTextBuf::<2048>::new());
+        if verb.eq_ignore_ascii_case("HDA_DUMP")
+            || verb.eq_ignore_ascii_case("CODEC")
+            || verb.eq_ignore_ascii_case("HDA")
+        {
+            if let Some(sub) = words.next() {
+                if sub.eq_ignore_ascii_case("SAVE") {
+                    let tag = if verb.eq_ignore_ascii_case("HDA_DUMP") {
+                        "HDA_DUMP"
+                    } else {
+                        "CODEC"
+                    };
+                    return match (words.next(), words.next()) {
+                        (None, None) => self.cmd_save_hda(
+                            "HDA_DUMP.TXT",
+                            tag,
+                            router,
+                            score,
+                            vol,
+                            local_word,
+                            audio_timing,
+                            heap_stats,
+                            now_us,
+                        ),
+                        (Some(path), None) => self.cmd_save_hda(
+                            path,
+                            tag,
+                            router,
+                            score,
+                            vol,
+                            local_word,
+                            audio_timing,
+                            heap_stats,
+                            now_us,
+                        ),
+                        _ => {
+                            self.push_log_line("ERR CODEC usage_codec_save_[path.txt]");
+                            false
+                        }
+                    };
+                }
+            }
+        }
+
+        router.sync_console_blank_state(
+            self.screen_blanked,
+            self.blank_timeout_secs,
+            self.last_input_us,
+        );
+        let mut reply = Box::new(HeapTextBuf::<8192>::new());
         router.exec_command_line(
             trimmed,
             score,
@@ -916,6 +1114,7 @@ impl WorkstationConsole {
             now_us,
             &mut *reply,
         );
+        self.sync_from_router(router, now_us);
         let text = reply.as_str();
         let ok = !text.starts_with("ERR ");
         if depth == 0 || !ok {
@@ -1148,7 +1347,7 @@ impl WorkstationConsole {
             self.push_log_line("ERR reserved tracker slot");
             return false;
         }
-        let mut snapshot = Box::new(HeapTextBuf::<4096>::new());
+        let mut snapshot = Box::new(HeapTextBuf::<8192>::new());
         router.format_current_config(score, &mut *snapshot);
 
         match vol.write_file(path_s, snapshot.as_bytes()) {
@@ -1167,6 +1366,77 @@ impl WorkstationConsole {
             Err(e) => {
                 let mut msg = StackStr::<112>::new();
                 let _ = write!(msg, "ERR SAVE {}: {}", path_s, e);
+                self.push_log_line(msg.as_str());
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cmd_save_hda<S: ScoreControl>(
+        &mut self,
+        arg: &str,
+        tag: &str,
+        router: &mut DualFabricRouter,
+        score: &mut S,
+        vol: &mut dyn FatVolume,
+        local_word: Option<u8>,
+        audio_timing: AudioTiming,
+        heap_stats: ArenaStats,
+        now_us: u64,
+    ) -> bool {
+        let mut canon = [0u8; MAX_PATH_BYTES];
+        let n = match self.resolve_against_cwd(arg, &mut canon) {
+            Some(len) => len,
+            None => {
+                self.push_log_line("ERR CODEC invalid_path");
+                return false;
+            }
+        };
+        let path_s = core::str::from_utf8(&canon[..n]).unwrap_or("/HDA_DUMP.TXT");
+        if ["/SCOREA.LVT", "/SCOREB.LVT"]
+            .iter()
+            .any(|p| path_s.eq_ignore_ascii_case(p))
+        {
+            self.push_log_line("ERR reserved tracker slot");
+            return false;
+        }
+        let mut dump = Box::new(HeapTextBuf::<8192>::new());
+        let query = if tag == "HDA_DUMP" {
+            "HDA_DUMP ALL"
+        } else {
+            "CODEC ALL"
+        };
+        router.exec_command_line(
+            query,
+            score,
+            local_word,
+            audio_timing,
+            heap_stats,
+            now_us,
+            &mut *dump,
+        );
+        if dump.as_str().starts_with("ERR ") || dump.as_bytes().is_empty() {
+            self.push_log_line("ERR CODEC report unavailable");
+            return false;
+        }
+        match vol.write_file(path_s, dump.as_bytes()) {
+            Ok(()) => {
+                self.reload_browser(vol);
+                let mut msg = StackStr::<112>::new();
+                let _ = write!(
+                    msg,
+                    "OK {} SAVE {} bytes={}",
+                    tag,
+                    path_s,
+                    dump.as_bytes().len()
+                );
+                self.push_log_line(msg.as_str());
+                true
+            }
+            Err(e) => {
+                let mut msg = StackStr::<112>::new();
+                let _ = write!(msg, "ERR {} SAVE {}: {}", tag, path_s, e);
                 self.push_log_line(msg.as_str());
                 false
             }
@@ -1270,7 +1540,7 @@ impl WorkstationConsole {
         };
         let _ = write!(
             line,
-            " LEVIATHAN-EFI v0.2 WORKSTATION  F3:Tracker F2:CFG F5:Ref TAB:Pane  {}",
+            " LEVIATHAN-EFI v0.2 WORKSTATION  F3:Tracker F2:CFG F5:Ref F12:Blank TAB:Pane  {}",
             focus_badge
         );
         self.put_str(0, 0, cols, line.as_str(), COL_FG_ACCENT, COL_BG_HEADER);
@@ -1407,13 +1677,14 @@ impl WorkstationConsole {
             line.clear();
             let _ = write!(
                 line,
-                " BYTEBUS STUDIO ROUTES ({})  RX:{}",
+                " BYTEBUS STUDIO ROUTES ({}) RX:{} C0:{}",
                 router.route_count(),
                 if router.receive_selected() {
                     "ON"
                 } else {
                     "OFF"
-                }
+                },
+                router.control_net().local_ip,
             );
             self.put_str(
                 route_hdr_row,
@@ -1549,21 +1820,39 @@ impl WorkstationConsole {
             COL_BG_HEADER
         };
         self.fill_row_bg(mid_end, shell_hdr_bg);
+        let log_vis_rows = (rows - 1).saturating_sub(mid_end + 1);
+        let stored_logs = self.log_count.min(LOG_RING_LINES);
+        let max_scroll = stored_logs.saturating_sub(log_vis_rows);
+        let eff_scroll = self.log_scroll.min(max_scroll);
+        line.clear();
+        if eff_scroll > 0 {
+            let _ = write!(
+                line,
+                " INTERACTIVE SHELL & TCP :9480 LOG  (UP/DN: Hist | PGUP/PGDN: Scroll +{} | ENTER: Run)",
+                eff_scroll
+            );
+        } else {
+            let _ = line.write_str(
+                " INTERACTIVE SHELL & TCP :9480 LOG  (UP/DN: History | PGUP/PGDN: Scroll | ENTER: Run)",
+            );
+        }
+        if self.blank_timeout_secs > 0 {
+            let idle_s = now_us.saturating_sub(self.last_input_us) / 1_000_000;
+            let _ = write!(line, " [IDLE {}/{}s]", idle_s, self.blank_timeout_secs);
+        }
         self.put_str(
             mid_end,
             0,
             cols,
-            " INTERACTIVE SHELL & TCP :9480 COMMAND LOG  (UP/DN: History | ENTER: Execute)",
+            line.as_str(),
             COL_FG_PRIMARY,
             shell_hdr_bg,
         );
 
         // Rolling console output log (Rows mid_end+1 .. rows-1)
-        let log_vis_rows = (rows - 1).saturating_sub(mid_end + 1);
-        let stored_logs = self.log_count.min(LOG_RING_LINES);
-        let show_logs = stored_logs.min(log_vis_rows);
+        let show_logs = stored_logs.saturating_sub(eff_scroll).min(log_vis_rows);
         for i in 0..show_logs {
-            let offset_from_newest = show_logs - 1 - i;
+            let offset_from_newest = eff_scroll + (show_logs - 1 - i);
             if let Some(txt) = self.recent_log_line(offset_from_newest) {
                 line.clear();
                 let _ = line.write_str(txt);
@@ -1636,6 +1925,27 @@ impl WorkstationConsole {
             Some(info) => info,
             None => return 0,
         };
+        if self.screen_blanked {
+            if max_cells == 0 || self.blank_clear_y >= fb.height {
+                return 0;
+            }
+            let pixel_budget =
+                max_cells.saturating_mul(96 * (self.scale as usize) * (self.scale as usize));
+            let rows_step = ((pixel_budget / (fb.width.max(1) as usize)).clamp(4, 32)) as u32;
+            let y_end = self.blank_clear_y.saturating_add(rows_step).min(fb.height);
+            let black = pack_rgb(fb.format, 0, 0, 0);
+            self.fill_rect_mmio(
+                fb,
+                0,
+                self.blank_clear_y,
+                fb.width,
+                y_end - self.blank_clear_y,
+                black,
+            );
+            let swept = (y_end - self.blank_clear_y) as usize;
+            self.blank_clear_y = y_end;
+            return swept;
+        }
         if !self.margins_cleared {
             self.paint_outer_margins_once(fb);
             self.margins_cleared = true;
@@ -2249,5 +2559,557 @@ mod tests {
         // Once synced, unchanged grid performs 0 MMIO writes!
         assert_eq!(console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET), 0);
         assert!(vram.iter().any(|&px| px != 0));
+    }
+
+    #[test]
+    fn f12_and_blank_command_wipe_gop_to_black_in_bounded_strips_and_wake_safely() {
+        assert_eq!(
+            decode_efi_key(EfiInputKey {
+                scan_code: 0x0016,
+                unicode_char: 0
+            }),
+            Some(ConsoleKey::F12)
+        );
+
+        let mut vram = vec![0u32; 800 * 600];
+        let fb = GopFbInfo {
+            fb_base_phys: vram.as_mut_ptr() as u64,
+            fb_size_bytes: vram.len() * 4,
+            width: 800,
+            height: 600,
+            stride_pixels: 800,
+            format: GopPixelFormat::Bgrx8,
+        };
+        let mut console = WorkstationConsole::new(Some(fb));
+        let mut router = make_test_router();
+        let mut dsp = BareMetalDspEngine::new_boot_demo();
+        let mut vol = MemFatVolume::new_with_boot_layout(b"LEVIATHAN-LIVE-1");
+        vol.write_file(
+            "/KEEP.CFG",
+            b"BPM 128.0
+",
+        )
+        .unwrap();
+        console.reload_browser(&mut vol);
+
+        let timing = dsp.audio_timing(0);
+        let heap = ArenaStats::default();
+
+        // Paint active UI first so framebuffer is populated with non-black pixels.
+        console.refresh_shadow_grid(&router, &dsp, 2, Some(0x55), timing, heap, 50_000);
+        while console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET) > 0 {}
+        assert!(vram.iter().any(|&px| px != 0));
+
+        // Switch focus to Browser and select KEEP.CFG, then press F12 to blank screen!
+        console.handle_key(
+            ConsoleKey::Tab,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            60_000,
+        );
+        console.handle_key(
+            ConsoleKey::Down,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            60_000,
+        );
+        console.handle_key(
+            ConsoleKey::F12,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            60_000,
+        );
+        assert!(console.is_screen_blanked());
+
+        // Incremental scanline wipe must black out all 800x600 pixels without unbounded single-turn bursts.
+        let mut wipe_turns = 0usize;
+        while console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET) > 0 {
+            wipe_turns += 1;
+            assert!(wipe_turns <= 160);
+        }
+        assert!(
+            wipe_turns >= 10,
+            "expected bounded multi-turn scanline wipe, got {wipe_turns}"
+        );
+        assert!(
+            vram.iter().all(|&px| px == 0),
+            "all GOP pixels must be pitch-black #000000"
+        );
+        assert_eq!(console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET), 0);
+
+        // Pressing F8 (delete) while blanked must ONLY wake the display without deleting KEEP.CFG!
+        console.handle_key(
+            ConsoleKey::F8,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            70_000,
+        );
+        assert!(!console.is_screen_blanked());
+        let mut tmp = [0u8; 32];
+        assert!(vol.read_file("/KEEP.CFG", &mut tmp).is_ok());
+
+        // Repaint after wake restores visible TUI pixels, and `BLANK ON` / `BLANK OFF` shell commands toggle state.
+        console.refresh_shadow_grid(&router, &dsp, 2, Some(0x55), timing, heap, 75_000);
+        while console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET) > 0 {}
+        assert!(vram.iter().any(|&px| px != 0));
+
+        assert!(console.execute_shell_line(
+            "BLANK ON",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            80_000
+        ));
+        assert!(console.is_screen_blanked());
+        assert!(console.execute_shell_line(
+            "BLANK OFF",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            90_000
+        ));
+        assert!(!console.is_screen_blanked());
+    }
+
+    #[test]
+    fn gop_shell_displays_scrollable_hda_dump_and_saves_to_fat32() {
+        use crate::hda::{
+            classify_hda_pci_role, HdaCodecEntry, HdaDacNode, HdaMuxPathKind, HdaPciCandidate,
+            HdaPciScanReport, HdaPinRoute, HdaRouteNode, HdaTopologyReport,
+            HDA_FMT_48K_16BIT_STEREO, HDA_PIN_CTL_OUT_HP,
+        };
+        use rnet_efi::acpi::PciBdf;
+
+        let mut console = WorkstationConsole::new(None);
+        let mut router = make_test_router();
+        let mut dsp = BareMetalDspEngine::new_boot_demo();
+        let mut vol = MemFatVolume::new_with_boot_layout(b"LEVIATHAN-LIVE-1");
+        let timing = dsp.audio_timing(0);
+        let heap = ArenaStats::default();
+
+        let mut pci = HdaPciScanReport::empty();
+        let r_gpu = classify_hda_pci_role(0x1002, 0x15de, 0x04, 0x03).unwrap();
+        let r_amd = classify_hda_pci_role(0x1022, 0x15e3, 0x04, 0x03).unwrap();
+        pci.record_candidate(HdaPciCandidate {
+            bdf: PciBdf::new(0, 0, 1, 1),
+            vendor_id: 0x1002,
+            device_id: 0x15de,
+            base_class: 0x04,
+            sub_class: 0x03,
+            bar0_phys: 0xfebc_0000,
+            role: r_gpu,
+            priority: r_gpu.priority(),
+            selected: false,
+        });
+        pci.record_candidate(HdaPciCandidate {
+            bdf: PciBdf::new(0, 0, 9, 2),
+            vendor_id: 0x1022,
+            device_id: 0x15e3,
+            base_class: 0x04,
+            sub_class: 0x03,
+            bar0_phys: 0xfebf_8000,
+            role: r_amd,
+            priority: r_amd.priority(),
+            selected: true,
+        });
+
+        let mut topo = HdaTopologyReport::empty();
+        topo.pci = pci;
+        topo.statests_mask = 0x0001;
+        topo.active_cad = 0;
+        topo.active_afg_nid = 0x01;
+        topo.active_vendor_device_id = 0x10ec_0257;
+        topo.active_subsystem_id = 0x17aa_5084;
+        topo.dac_total = 2;
+        topo.pin_total = 2;
+        topo.codecs[0] = HdaCodecEntry {
+            cad: 0,
+            vendor_device_id: 0x10ec_0257,
+            revision_id: 0x0010_0002,
+            subsystem_id: 0x17aa_5084,
+            afg_nid: 0x01,
+            is_hdmi: false,
+            selected: true,
+        };
+        topo.codec_count = 1;
+        topo.dacs[0] = HdaDacNode {
+            nid: 0x02,
+            digital: false,
+            stream_tag: 1,
+            format: HDA_FMT_48K_16BIT_STEREO,
+            out_amp_0db_step: Some(0x57),
+        };
+        topo.dacs[1] = HdaDacNode {
+            nid: 0x03,
+            digital: false,
+            stream_tag: 1,
+            format: HDA_FMT_48K_16BIT_STEREO,
+            out_amp_0db_step: Some(0x57),
+        };
+        topo.dac_len = 2;
+        topo.nodes[0] = HdaRouteNode {
+            nid: 0x0c,
+            is_selector: false,
+            dac_fed: true,
+            selected_idx: None,
+            selected_nid: None,
+            conn_len: 2,
+            conn: [0x02, 0x0b, 0, 0, 0, 0, 0, 0],
+        };
+        topo.node_len = 1;
+        topo.pins[0] = HdaPinRoute {
+            nid: 0x14,
+            def_cfg: 0x9017_0110,
+            pin_cap: 0x0001_0014,
+            pin_ctl: HDA_PIN_CTL_OUT_HP,
+            eapd_byte: crate::hda::HDA_EAPD_ENABLE,
+            out_amp_muted: false,
+            overridden: false,
+            selected_idx: Some(0),
+            selected_nid: Some(0x0c),
+            path_kind: HdaMuxPathKind::DacFedNode,
+            conn_len: 2,
+            conn: [0x0c, 0x0d, 0, 0, 0, 0, 0, 0],
+        };
+        topo.pins[1] = HdaPinRoute {
+            nid: 0x21,
+            def_cfg: 0x0221_1020,
+            pin_cap: 0x0001_001c,
+            pin_ctl: HDA_PIN_CTL_OUT_HP,
+            eapd_byte: crate::hda::HDA_EAPD_ENABLE,
+            out_amp_muted: false,
+            overridden: false,
+            selected_idx: Some(1),
+            selected_nid: Some(0x03),
+            path_kind: HdaMuxPathKind::DirectAnalogDac,
+            conn_len: 2,
+            conn: [0x0c, 0x03, 0, 0, 0, 0, 0, 0],
+        };
+        topo.pin_len = 2;
+        router.set_hda_topology(topo);
+
+        assert!(console.execute_shell_line(
+            "HDA_DUMP",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            10_000,
+        ));
+        assert!(console
+            .recent_log_line(0)
+            .unwrap()
+            .starts_with("OK HDA_DUMP pci=2/2 statests=0x0001 cad=0 id=10ec:0257"));
+
+        // PageUp in Shell pane scrolls up to reveal earlier `HDA_PCI` lines in the 32-line ring!
+        console.handle_key(
+            ConsoleKey::PageUp,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            11_000,
+        );
+        console.refresh_shadow_grid(&router, &dsp, 2, None, timing, heap, 11_000);
+        let mut found_scroll_hdr = false;
+        let mut row_buf = [0u8; MAX_GRID_COLS];
+        for r in 0..MAX_GRID_ROWS {
+            let n = console.copy_back_row_ascii(r, &mut row_buf);
+            if n > 0 {
+                let s = core::str::from_utf8(&row_buf[..n]).unwrap_or("");
+                if s.contains("Scroll +") {
+                    found_scroll_hdr = true;
+                }
+            }
+        }
+        assert!(
+            found_scroll_hdr,
+            "expected shell scroll indicator after PageUp"
+        );
+        console.handle_key(
+            ConsoleKey::PageDown,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            12_000,
+        );
+
+        // Save full HDA dump directly to FAT32 USB stick for offline laptop inspection!
+        assert!(console.execute_shell_line(
+            "HDA_DUMP SAVE /HDA.TXT",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            15_000,
+        ));
+        let mut saved = [0u8; 2048];
+        let saved_len = vol.read_file("/HDA.TXT", &mut saved).unwrap();
+        let saved_str = core::str::from_utf8(&saved[..saved_len]).unwrap();
+        assert!(saved_str.contains("HDA_PCI idx=1 bdf=0000:00:09.2 id=1022:15e3"));
+        assert!(saved_str.contains("HDA_PIN nid=0x21 dev=hp_out"));
+
+        // Override speaker pin 0x14 live from GOP shell and save `/QUIRK.CFG` via `SAVE`!
+        assert!(console.execute_shell_line(
+            "HDA_PIN_MUX 0x14 MUX 1 CTL 0xc0 EAPD BTL",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            16_000,
+        ));
+        assert!(console.recent_log_line(0).unwrap().contains(
+            "OK HDA_PIN_MUX nid=0x14 ctl=0xc0 eapd=0x03 amp=unmuted mux=1->0x0d(override)"
+        ));
+        assert_eq!(router.pending_hda_override_count(), 1);
+        assert!(console.execute_shell_line(
+            "SAVE /QUIRK.CFG",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            17_000,
+        ));
+        let mut cfg_buf = [0u8; 2048];
+        let cfg_len = vol.read_file("/QUIRK.CFG", &mut cfg_buf).unwrap();
+        let cfg_str = core::str::from_utf8(&cfg_buf[..cfg_len]).unwrap();
+        assert!(cfg_str.contains("HDA_PIN_MUX 0x14 MUX 1 CTL 0xc0 EAPD 0x03 AMP UNMUTE"));
+    }
+
+    #[test]
+    fn blank_timeout_auto_blanks_after_idle_seconds_and_resets_on_key_input() {
+        let mut vram = vec![0u32; 800 * 600];
+        let fb = GopFbInfo {
+            fb_base_phys: vram.as_mut_ptr() as u64,
+            fb_size_bytes: vram.len() * 4,
+            width: 800,
+            height: 600,
+            stride_pixels: 800,
+            format: GopPixelFormat::Bgrx8,
+        };
+        let mut console = WorkstationConsole::new(Some(fb));
+        let mut router = make_test_router();
+        let mut dsp = BareMetalDspEngine::new_boot_demo();
+        let mut vol = MemFatVolume::new_with_boot_layout(b"LEVIATHAN-LIVE-1");
+        vol.write_file(
+            "/STAGE.CFG",
+            b"BPM 130.0
+",
+        )
+        .unwrap();
+        console.reload_browser(&mut vol);
+
+        let timing = dsp.audio_timing(0);
+        let heap = ArenaStats::default();
+
+        // Paint active TUI at t = 5.0s uptime (`5_000_000 us`), then arm `BLANK TIMEOUT 10`!
+        console.refresh_shadow_grid(&router, &dsp, 2, Some(0x55), timing, heap, 5_000_000);
+        while console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET) > 0 {}
+        assert!(vram.iter().any(|&px| px != 0));
+
+        assert!(console.execute_shell_line(
+            "BLANK TIMEOUT 10",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            5_000_000,
+        ));
+        assert_eq!(console.blank_timeout_secs(), 10);
+        assert_eq!(router.blank_timeout_secs(), 10);
+        assert!(!console.is_screen_blanked());
+
+        // At t = 12.0s (7s since arming < 10s), screen must remain awake.
+        assert!(!console.poll_idle_blank(&mut router, 12_000_000));
+        assert!(!console.is_screen_blanked());
+
+        // Keystroke at t = 12.0s switches focus to Browser, selects STAGE.CFG, and resets the 10s timer!
+        console.handle_key(
+            ConsoleKey::Tab,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            12_000_000,
+        );
+        console.handle_key(
+            ConsoleKey::Down,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            12_000_000,
+        );
+
+        // At t = 21.999999s (9.999999s since keystroke), still awake!
+        assert!(!console.poll_idle_blank(&mut router, 21_999_999));
+        assert!(!console.is_screen_blanked());
+
+        // At t = 22.0s (exact 10.0s idle), auto-blank triggers and bounded scanline wipe clears VRAM!
+        assert!(console.poll_idle_blank(&mut router, 22_000_000));
+        assert!(console.is_screen_blanked());
+        assert!(router.is_screen_blanked());
+        while console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET) > 0 {}
+        assert!(vram.iter().all(|&px| px == 0));
+
+        // Pressing F8 at t = 30.0s wakes the screen WITHOUT deleting STAGE.CFG, and restarts the 10s countdown!
+        console.handle_key(
+            ConsoleKey::F8,
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            30_000_000,
+        );
+        assert!(!console.is_screen_blanked());
+        assert!(!router.is_screen_blanked());
+        let mut buf = [0u8; 32];
+        assert!(vol.read_file("/STAGE.CFG", &mut buf).is_ok());
+
+        // At t = 39.5s (9.5s since wake), still awake; at t = 40.0s, auto-blanks again!
+        assert!(!console.poll_idle_blank(&mut router, 39_500_000));
+        assert!(console.poll_idle_blank(&mut router, 40_000_000));
+        assert!(console.is_screen_blanked());
+
+        // Remote `TCP :9480` / router `BLANK OFF` + `BLANK TIMEOUT OFF` wakes and disables auto-blank!
+        let mut out = alloc::string::String::new();
+        router.exec_command_line(
+            "BLANK OFF",
+            &mut dsp,
+            None,
+            timing,
+            heap,
+            41_000_000,
+            &mut out,
+        );
+        router.exec_command_line(
+            "BLANK TIMEOUT OFF",
+            &mut dsp,
+            None,
+            timing,
+            heap,
+            41_000_000,
+            &mut out,
+        );
+        assert!(!console.poll_idle_blank(&mut router, 41_000_000));
+        assert!(!console.is_screen_blanked());
+        assert_eq!(console.blank_timeout_secs(), 0);
+        assert!(!console.poll_idle_blank(&mut router, 100_000_000));
+    }
+
+    #[test]
+    fn autorun_cfg_with_net_cfg_overrides_stage_ips_and_updates_gop_panel() {
+        let mut console = WorkstationConsole::new(None);
+        let mut router = make_test_router();
+        let mut dsp = BareMetalDspEngine::new_boot_demo();
+        let mut vol = MemFatVolume::new_with_boot_layout(b"LEVIATHAN-LIVE-1");
+        let timing = dsp.audio_timing(0);
+        let heap = ArenaStats::default();
+
+        let autorun = b"# Stage network + preset boot profile
+NET_CFG ctrl0 IP 10.10.0.2/24 GW 10.10.0.1 PEER 10.10.0.10:9488
+NET_CFG synth1 IP 10.11.0.2/24 PEER 10.11.0.20:9489
+ROUTE CLEAR
+ROUTE SET ctrl0 10.10.0.10:9488 2 synth1 10.11.0.20:9489 102 id
+BLANK TIMEOUT 60
+";
+        vol.write_file("/AUTORUN.CFG", autorun).unwrap();
+
+        assert!(console.execute_shell_line(
+            "LOAD /AUTORUN.CFG",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            0,
+        ));
+        let (c_net, s_net) = router.take_pending_l2_reconfig().unwrap();
+        assert_eq!(c_net.local_ip, core::net::Ipv4Addr::new(10, 10, 0, 2));
+        assert_eq!(c_net.gateway, Some(core::net::Ipv4Addr::new(10, 10, 0, 1)));
+        assert_eq!(c_net.peer, "10.10.0.10:9488".parse().unwrap());
+        let s_net = s_net.unwrap();
+        assert_eq!(s_net.local_ip, core::net::Ipv4Addr::new(10, 11, 0, 2));
+        assert_eq!(s_net.peer, "10.11.0.20:9489".parse().unwrap());
+        assert_eq!(console.blank_timeout_secs(), 60);
+        assert_eq!(router.route_count(), 1);
+
+        // Verify GOP shadow grid renders live `C0:10.10.0.2` and `SAVE /STAGE_OUT.CFG` round-trips `NET_CFG`!
+        console.refresh_shadow_grid(&router, &dsp, 2, Some(0x33), timing, heap, 1_000_000);
+        let mut saw_c0_ip = false;
+        let mut row_buf = [0u8; MAX_GRID_COLS];
+        for r in 0..MAX_GRID_ROWS {
+            let n = console.copy_back_row_ascii(r, &mut row_buf);
+            if n > 0 {
+                let s = core::str::from_utf8(&row_buf[..n]).unwrap_or("");
+                if s.contains("C0:10.10.0.2") {
+                    saw_c0_ip = true;
+                }
+            }
+        }
+        assert!(
+            saw_c0_ip,
+            "GOP panel must display active ControlPort0 stage IP"
+        );
+
+        assert!(console.execute_shell_line(
+            "SAVE /STAGE_OUT.CFG",
+            &mut router,
+            &mut dsp,
+            &mut vol,
+            None,
+            timing,
+            heap,
+            2_000_000,
+        ));
+        let mut saved = [0u8; 4096];
+        let len = vol.read_file("/STAGE_OUT.CFG", &mut saved).unwrap();
+        let saved_s = core::str::from_utf8(&saved[..len]).unwrap();
+        assert!(saved_s.contains("NET_CFG ctrl0 IP 10.10.0.2/24 GW 10.10.0.1 PEER 10.10.0.10:9488"));
+        assert!(saved_s.contains("NET_CFG synth1 IP 10.11.0.2/24 GW NONE PEER 10.11.0.20:9489"));
     }
 }
