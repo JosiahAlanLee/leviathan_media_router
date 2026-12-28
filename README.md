@@ -139,6 +139,12 @@ Run `bash scripts/build_uefi.sh l14` and extract `target/uefi/leviathan-l14-usb.
 
 The offline app keeps UEFI services active, uses the firmware console for keyboard and a single display, and skips network startup. Audio is experimental on the HP 15-f033wm (Intel 8086:0f04) and ThinkPad L14 Gen 3 (Intel 51c8/51ca). The KVM test uses 2668. Check the numbered LEV logs on USB for the controller, codec and output pin readbacks. On shutdown, HDA stop records the DMA cursor, status and highest absolute 16-bit monitor sample rendered for the ring. A nonzero peak alone cannot confirm speaker output. Create `SILENT.TXT` in the root to skip probing. Silent editing uses approximate timing. Mouse and external display management are outside this build.
 
+#### HP headphone trial
+
+The HP 15-f033wm test build uses `bash scripts/build_uefi.sh l14-sse2` and `target/uefi/leviathan-l14-sse2-usb.zip`. It requires Python 3, rust-src and a Rust toolchain supporting unstable target specs and build-std. The test here used Rust 1.100 with `RUSTC_BOOTSTRAP=1` for the build command. The script derives a native SSE2 target from the compiler's own UEFI target and rebuilds core and alloc for the same ABI. The stock l14 target remains available.
+
+On the HP with Realtek 10ec:0282 and subsystem 103c:21dd, the tracker uses DAC 02, mixer 0c and headphone jack 21, disables the speaker and reads back the route before starting. Look for HP21 in the USB log. Sense bit 31 reports plug presence. Keep headphones off your ears for initial tests. The laptop monitor starts at 4% and tops out at 16%. Press K while stopped for a 400 ms, 200 Hz check independent of the song. The check has a separate 5% gain cap and stays out of recordings. Backslash stops monitor DMA for the session. A detected playback overrun or stalled stream also cuts monitoring until reboot. A firmware freeze can delay this check. The shutdown log separates check count, music peak, unscaled mix peak and timing. KVM uses a different codec and cannot validate analog jack output.
+
 The newest valid project opens stopped. F6 plays, semicolon and apostrophe change monitor level, F2 saves. To shut down from the tracker, wait for any take to finish, then use F3 and press F10 twice in the shell.
 
 ### Laptop and stage profiles

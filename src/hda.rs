@@ -74,6 +74,16 @@ pub const fn is_gpu_hdmi_hda_pci(vendor_id: u16, device_id: u16) -> bool {
         || (vendor_id == 0x8086 && matches!(device_id, 0x4f90..=0x4f93 | 0xe2f7))
 }
 
+/// Exact codec and subsystem reported by the HP 15-f033wm. Leave
+/// other Realtek boards, the router and QEMU on their own routing.
+pub const fn hp15_headphones(codec: u32, subsystem: u32) -> bool {
+    cfg!(feature = "l14") && codec == 0x10ec_0282 && subsystem == 0x103c_21dd
+}
+
+fn hp15_jack(nid: u8, config: u32) -> bool {
+    nid == 0x21 && config >> 30 == 0 && (config >> 20) & 15 == 2
+}
+
 /// Functional classification of a PCI audio controller candidate (`0403` or `0401`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HdaPciRole {
@@ -1728,6 +1738,38 @@ impl HdaController {
         }
     }
 
+    /// Read the HP headphone path after setup. Use only standard get
+    /// verbs on the known codec. Bit 31 of pin sense indicates presence.
+    #[cfg(feature = "l14")]
+    pub fn hp15_readback(&mut self, mut delay: impl FnMut(u64)) -> Result<[u32; 12], HdaError> {
+        let t = &self.topology;
+        if !hp15_headphones(t.active_vendor_device_id, t.active_subsystem_id)
+            || t.find_pin(0x21).and_then(|p| p.selected_nid) != Some(0x0c)
+        {
+            return Err(HdaError::NoDacFound);
+        }
+        let mut values = [0; 12];
+        let verbs = [
+            (0x21, 0xf0900),
+            (0x21, 0xf0100),
+            (0x21, 0xf0700),
+            (0x14, 0xf0700),
+            (0x02, 0xf0600),
+            (0x02, 0xa0000),
+            (0x02, 0xba000),
+            (0x02, 0xb8000), // DAC L/R output
+            (0x0c, 0xb2000),
+            (0x0c, 0xb0000), // mixer input 0
+            (0x21, 0xba000),
+            (0x21, 0xb8000), // headphone L/R output
+        ];
+        for (value, (nid, verb)) in values.iter_mut().zip(verbs) {
+            // SAFETY: command DMA remains live and the caller owns this codec.
+            *value = unsafe { self.cmd(self.codec_cad, nid, verb, &mut delay)? };
+        }
+        Ok(values)
+    }
+
     /// Read back the codec's output enables separately from the requested route.
     #[cfg(feature = "l14")]
     pub fn read_pin_enables(
@@ -1919,12 +1961,15 @@ impl HdaController {
             self.topology.codecs[codec_slot].subsystem_id = subsys_id;
         }
 
+        let jack_only = hp15_headphones(vendor_device_id, subsys_id);
         // Power AFG to D0 (`SET_POWER_STATE = 0x705_00`), assert AFG-level external
         // amplifier power (`SET_EAPD_BTLENABLE = 0x70C_02`), and query default Output/Input Amp Caps.
         // SAFETY: CORB/RIRB live.
         let _ = unsafe { self.cmd(cad, afg_nid, 0x70500, delay_us) };
-        let _ = unsafe { self.cmd(cad, afg_nid, 0x70c02, delay_us) };
-        delay_us(100);
+        if !jack_only {
+            let _ = unsafe { self.cmd(cad, afg_nid, 0x70c02, delay_us) };
+        }
+        delay_us(if jack_only { 10_000 } else { 100 });
         let afg_amp_cap = unsafe { self.cmd(cad, afg_nid, 0xf0012, delay_us) }.unwrap_or(0);
         let afg_in_amp_cap = unsafe { self.cmd(cad, afg_nid, 0xf000d, delay_us) }.unwrap_or(0);
         let widgets = unsafe { self.cmd(cad, afg_nid, 0xf0004, delay_us)? };
@@ -2075,13 +2120,23 @@ impl HdaController {
                     if hop == 1 && in_amp {
                         let in_gain =
                             unsafe { self.unity_in_amp_gain(cad, nid, afg_in_amp_cap, delay_us) };
-                        let unmute_slots = conn_len.max(4).min(8) as u32;
+                        let unmute_slots = if jack_only {
+                            conn_len.min(8)
+                        } else {
+                            conn_len.max(4).min(8)
+                        } as u32;
                         for idx in 0..unmute_slots {
                             // Only unmute DAC-fed inputs when conn_list is known so analog mic/beep
                             // loopback inputs stay muted on laptop mixers!
                             if conn_len > 0 && (idx as usize) < conn_len {
                                 let src = conn[idx as usize];
                                 if !nid_mask_contains(&dac_fed_mask, src) {
+                                    if jack_only {
+                                        // Explicitly mute analog loopback inputs on this codec.
+                                        let _ = unsafe {
+                                            self.cmd(cad, nid, 0x37080 | (idx << 8), delay_us)
+                                        };
+                                    }
                                     continue;
                                 }
                             }
@@ -2134,6 +2189,20 @@ impl HdaController {
             let pin_cap = unsafe { self.cmd(cad, nid, 0xf000c, delay_us) }.unwrap_or(0);
             if let Some(pin_ctl) = output_pin_widget_control(pin_cap) {
                 let def_cfg = unsafe { self.cmd(cad, nid, 0xf1c00, delay_us) }.unwrap_or(0);
+                if jack_only && !hp15_jack(nid, def_cfg) {
+                    // Keep the fixed speaker (14) and NC outputs disabled,
+                    // including during probe. Do not power the speaker amplifier.
+                    unsafe {
+                        self.cmd(cad, nid, 0x70700, delay_us)?;
+                        if out_amp {
+                            self.cmd(cad, nid, 0x3b080, delay_us)?;
+                        }
+                        if pin_cap & (1 << 16) != 0 {
+                            self.cmd(cad, nid, 0x70c00, delay_us)?;
+                        }
+                    }
+                    continue;
+                }
                 let mut conn = [0u8; 16];
                 let conn_len = if has_conn {
                     unsafe { self.read_widget_conn_list(cad, nid, &mut conn, delay_us) }
@@ -2148,7 +2217,10 @@ impl HdaController {
                 if let Some((sel_idx, _, _)) = route_opt {
                     let _ = unsafe { self.cmd(cad, nid, 0x70100 | (sel_idx as u32), delay_us) };
                 }
-                let _ = unsafe { self.cmd(cad, nid, 0x70c02, delay_us) };
+                let eapd = !jack_only || pin_cap & (1 << 16) != 0;
+                if eapd {
+                    let _ = unsafe { self.cmd(cad, nid, 0x70c02, delay_us) };
+                }
                 let _ = unsafe { self.cmd(cad, nid, 0x70700 | u32::from(pin_ctl), delay_us) };
                 if out_amp {
                     let gain = unsafe { self.unity_out_amp_gain(cad, nid, afg_amp_cap, delay_us) };
@@ -2190,7 +2262,7 @@ impl HdaController {
                         def_cfg,
                         pin_cap,
                         pin_ctl,
-                        eapd_byte: HDA_EAPD_ENABLE,
+                        eapd_byte: if eapd { HDA_EAPD_ENABLE } else { 0 },
                         out_amp_muted: false,
                         overridden: false,
                         selected_idx: sel_i,
@@ -2531,6 +2603,25 @@ mod tests {
             encode_verb(0, 2, 0x20000 | (HDA_FMT_48K_16BIT_STEREO as u32)),
             0x0022_0011
         );
+    }
+
+    #[test]
+    fn hp15_route_excludes_speakers_and_nc() {
+        assert_eq!(
+            hp15_headphones(0x10ec0282, 0x103c21dd),
+            cfg!(feature = "l14")
+        );
+        assert!(!hp15_headphones(0x10ec0282, 0x103c21de));
+        assert!(hp15_jack(0x21, 0x03211040));
+        for (n, d) in [
+            (0x14, 0x90170110),
+            (0x17, 0x40020008),
+            (0x1b, 0x411111f0),
+            (0x1e, 0x411111f0),
+            (0x21, 0x43211040),
+        ] {
+            assert!(!hp15_jack(n, d));
+        }
     }
 
     #[test]

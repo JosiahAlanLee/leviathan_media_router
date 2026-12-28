@@ -28,8 +28,8 @@ case "$mode" in
     tag_text="LEVIATHAN-LIVE-1"
     features=()
     ;;
-  l14)
-    name="leviathan-l14"
+  l14|l14-sse2)
+    name="leviathan-$mode"
     tag_text="LEVIATHAN-LIVE-1"
     features=(--features l14)
     ;;
@@ -39,12 +39,28 @@ case "$mode" in
     features=(--no-default-features --features hardware)
     ;;
   *)
-    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|l14|hardware]" >&2
+    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|l14|l14-sse2|hardware]" >&2
     exit 2
     ;;
 esac
 
-cargo build --profile efi --target "$target" --bin leviathan-efi "${features[@]}"
+if [[ "$mode" == l14-sse2 ]]; then
+  # Rebuild core, alloc, compiler-builtins and the entire application with
+  # one ABI. Enabling SSE on the stock softfloat sysroot mixes float ABIs.
+  # Requires rust-src and a toolchain supporting Cargo's build-std.
+  mkdir -p target/uefi
+  target=x86_64-uefi-sse2
+  spec="target/uefi/$target.json"
+  rustc -Z unstable-options --print target-spec-json --target x86_64-unknown-uefi |
+    python3 -c 'import json,sys
+t=json.load(sys.stdin)
+if t.pop("rustc-abi",None)!="softfloat": sys.exit("Review upstream UEFI target ABI")
+t["features"]="-mmx,+sse,+sse2"
+json.dump(t,sys.stdout,indent=2)' > "$spec"
+  cargo build --locked -Zbuild-std=core,alloc -Zjson-target-spec --profile efi --target "$spec" --bin leviathan-efi --features l14
+else
+  cargo build --profile efi --target "$target" --bin leviathan-efi "${features[@]}"
+fi
 
 mkdir -p target/uefi
 cd target/uefi

@@ -523,10 +523,15 @@ impl WorkstationConsole {
     }
 
     #[cfg(feature = "l14")]
-    pub fn laptop_status(&mut self, audio: bool, gain: u8) {
+    pub fn laptop_status(&mut self, audio: bool, gain: u8, muted: bool) {
         let mut line = StackStr::<120>::new();
         if audio {
-            let _=write!(line,"EFI   USB    HDA 48k    Monitor {:3}%   ; lower   ' raise    F3 then F10 twice powers off",gain);
+            let _=write!(line,"HDA 48k   Monitor {:3}%   K check (stopped)   ; lower   ' raise   BACKSLASH cut audio   F3 F10 F10 off",gain);
+        } else if muted {
+            let _ = write!(
+                line,
+                "AUDIO CUT   Silent until reboot   See LEV log   F3 then F10 twice powers off"
+            );
         } else {
             let _ = write!(
                 line,
