@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
+mod block;
 mod history;
 use super::*;
 use crate::dsp_engine::{BareMetalDspEngine as Dsp, BOOT_PATTERN_COUNT};
 use crate::router::{parse_bpm_tenths, PatternLaunchMode, MAX_BPM_TENTHS, MIN_BPM_TENTHS};
 use alloc::vec::Vec;
-use history::{History, Value};
+use history::{History, PatternData, Value};
 use leviathan_core::{AutomationRow, NoteCell, PlaybackRate, MAX_CHAIN_ENTRIES};
 use leviathan_dsp::MACHINE_SPECS;
 use ConsoleKey::*;
@@ -26,6 +27,12 @@ const RATES: [PlaybackRate; 6] = [
     PlaybackRate::EightX,
 ];
 
+#[derive(Debug)]
+enum Clip {
+    Pattern(PatternData),
+    Block(block::Block),
+}
+
 #[derive(Debug, Default)]
 pub struct Editor {
     history: History,
@@ -40,9 +47,8 @@ pub struct Editor {
     param: usize,
     step: usize,
     copied: Option<usize>,
-    clipboard: Vec<NoteCell>,
-    automation: Vec<AutomationRow>,
-    timing: Option<(PlaybackRate, f32)>,
+    anchor: Option<(usize, usize)>,
+    clipboard: Option<Clip>,
     order: Option<Vec<u8>>,
     // One extra byte makes overlong input invalid instead of silently accepting a prefix.
     tempo: Option<StackStr<6>>,
@@ -113,6 +119,7 @@ impl Editor {
             self.follow = false;
             self.order = None;
             self.tempo = None;
+            self.anchor = None;
             self.confirm = None;
             c.confirm_delete = false;
             c.ui_dirty = true;
@@ -196,6 +203,9 @@ impl Editor {
                 F8 => "F8 again: erase this pattern",
                 _ => "F12 again: clear the entire grid and order",
             };
+            return true;
+        }
+        if self.block_key(key, d) {
             return true;
         }
         let (p, l, r) = (self.pat, self.lane, self.row);
@@ -300,39 +310,17 @@ impl Editor {
             }
 
             F9 => {
-                let pat = &d.patterns[p];
-
-                self.clipboard.clear();
-
-                for lane in &pat.lanes {
-                    self.clipboard.extend_from_slice(&lane[..16]);
-                }
-
-                self.automation = pat.automation[..16].to_vec();
-
-                self.timing = Some((pat.rate, pat.swing));
-
+                self.clipboard = Some(Clip::Pattern(PatternData::capture(&d.patterns[p])));
                 self.copied = Some(p);
-
-                self.msg = "Pattern copied"
+                self.msg = "Pattern copied";
             }
-
             F10 => {
-                if let Some((rate, swing)) = self.timing {
-                    let pat = &mut d.patterns[p];
-
-                    for (lane, src) in pat.lanes.iter_mut().zip(self.clipboard.chunks_exact(16)) {
-                        lane[..16].copy_from_slice(src)
-                    }
-
-                    pat.automation[..16].copy_from_slice(&self.automation);
-
-                    pat.rate = rate;
-                    pat.swing = swing;
-
+                if let Some(Clip::Pattern(clip)) = &self.clipboard {
+                    clip.paste(&mut d.patterns[p]);
                     d.player.invalidate_pattern_timing(p);
-
-                    self.msg = "Pattern pasted"
+                    self.msg = "Pattern pasted";
+                } else {
+                    self.msg = "Clipboard empty";
                 }
             }
 
@@ -505,6 +493,7 @@ impl Editor {
                 id
             );
         }
+        let selection = self.selection();
         if let Some(entry) = &self.tempo {
             c.fill_row_bg(2, COL_BG_SELECT);
             text!(
@@ -517,7 +506,36 @@ impl Editor {
             );
         } else if self.order.is_none() && !self.rec.active() {
             let (undo, redo) = self.history.counts();
-            text!(2, 1, grey, dark, "I / O  -1 / +1 BPM     Enter  set tempo");
+            if let Some(area) = selection {
+                text!(
+                    2,
+                    1,
+                    gold,
+                    dark,
+                    "BLOCK  {} lanes x {} rows    Esc cancel",
+                    area.width,
+                    area.height
+                );
+            } else {
+                text!(
+                    2,
+                    1,
+                    grey,
+                    dark,
+                    "1 Block    I/O BPM -/+    Enter set tempo"
+                );
+            }
+            if let Some(Clip::Block(clip)) = &self.clipboard {
+                text!(
+                    2,
+                    69,
+                    accent,
+                    dark,
+                    "F10 Paste {}x{}",
+                    clip.area.width,
+                    clip.area.height
+                );
+            }
             text!(
                 2,
                 44,
@@ -558,7 +576,11 @@ impl Editor {
             for r in 0..16 {
                 let n = p.lanes[lane][r];
                 let running = s.playing && s.active_pattern == self.pat && r == play;
-                let bg = if r == self.row && lane == self.lane {
+                let selected = selection.is_some_and(|area| area.contains(lane, r));
+                let corner = selected && r == self.row && lane == self.lane;
+                let bg = if corner {
+                    gold
+                } else if selected || (r == self.row && lane == self.lane) {
                     COL_BG_SELECT
                 } else if running {
                     COL_BG_HEADER
@@ -572,7 +594,7 @@ impl Editor {
                         4 + r,
                         0,
                         if running { green } else { grey },
-                        bg,
+                        dark,
                         "{}{:02}",
                         if running { ">" } else { " " },
                         r
@@ -580,7 +602,9 @@ impl Editor {
                 }
                 c.put_span_bg(4 + r, col, width - 1, bg);
                 if n.active {
-                    let fg = if n.lock.mask != 0 {
+                    let fg = if corner {
+                        dark
+                    } else if n.lock.mask != 0 {
                         gold
                     } else if running {
                         green
@@ -600,10 +624,17 @@ impl Editor {
                         if n.lock.mask != 0 { "*" } else { " " }
                     );
                     if width >= 13 {
-                        text!(4 + r, col + 7, grey, bg, " {:03}%", n.probability);
+                        text!(
+                            4 + r,
+                            col + 7,
+                            if corner { dark } else { grey },
+                            bg,
+                            " {:03}%",
+                            n.probability
+                        );
                     }
                 } else {
-                    text!(4 + r, col, grey, bg, "---");
+                    text!(4 + r, col, if corner { dark } else { grey }, bg, "---");
                 }
             }
         }
@@ -645,8 +676,19 @@ impl Editor {
             }
         );
         text!(23,1,accent,dark,"OCT {}    STEP {}    LANE {} / {}    ROW {:02}     CLIP {}     NOTES + HEX VELOCITY    * LOCK",4+self.octave,[1,2,4,8,0][self.step],self.lane,lane.machine_slug,self.row,self.copied.map_or('-',|i|b"0123456789ABCDEF"[i] as char));
-        text!(25,1,main,dark,"Z S X D C V G B H N J M   /   Q 2 W 3 E R 5 T 6 Y 7 U      , / octave     0 step     . skip");
-        text!(26,1,main,dark,"Arrows move   PgUp/Dn pattern   Tab field   - = change   [ ] lock slot   9 unlock   Del erase");
+        if selection.is_some() {
+            text!(
+                25,
+                1,
+                main,
+                dark,
+                "Arrows resize    F9 copy    Backspace cut    F10 paste    Del clear"
+            );
+            text!(26,1,accent,dark,"- / =  down / up a semitone      , / slash  down / up an octave      1 or Esc exit");
+        } else {
+            text!(25,1,main,dark,"Z S X D C V G B H N J M   /   Q 2 W 3 E R 5 T 6 Y 7 U      , / octave     0 step     . skip");
+            text!(26,1,main,dark,"Arrows move   PgUp/Dn pattern   Tab field   - = change   [ ] lock slot   9 unlock   Del erase");
+        }
         text!(27,1,main,dark,"Space run/pause    F5 loop    F6 play song once    F7 mute    F9 copy   F10 paste    F11 order");
         #[cfg(feature = "workstation-release")]
         text!(

@@ -120,14 +120,19 @@ The launcher boots without networking and creates a persistent `workstation.img`
 | Tab, minus / equals | Select and decrease / increase velocity, gate, chance, sound lock, swing, playback rate or lane level |
 | [ and ], 9 | Select a named sound parameter, clear that lock on this step. Gold asterisks mark locked notes. Velocities display in hex. |
 | Space, F5, F6, F7 | Pause/resume, loop pattern, follow and play order once, mute lane |
-| F9 / F10 | Copy / paste all eight lanes with pattern timing and ByteBus automation |
+| 1, arrows, Home / End | Start a block and extend it in either direction. Press 1 or Escape to deselect. |
+| F9 / F10 | Copy the selection or, without one, the whole pattern. Paste the last copy. |
+| Backspace / Delete in a block | Cut / clear the selection. Clearing keeps the clipboard. |
+| Minus / equals, comma / slash in a block | Shift active notes down / up by one semitone or one octave |
 | F11 | Edit the order. Delete clears, Backspace trims, 0–F append up to 64 entries. Enter accepts a nonempty order and Escape cancels. The shell uses decimal IDs. |
 | F8 twice / F12 twice | Clear this pattern / all patterns and order. Both retain the mixer. |
 | F2 / F4 twice | Save score / load latest valid score, stopped |
 | P / Escape during recording | Play the order into a stereo WAV / cancel the take |
 | F3 | Switch to the shell and FAT browser. Tab changes pane. |
 
-**Undo and redo.** A and F work from the grid. In the order editor they still enter pattern IDs. Accepting an order or tempo, pasting, clearing a pattern or clearing the whole bank counts as one edit. Notes, locks, timing, lane levels and mutes are reversible too. Undoing or redoing a bank clear leaves playback stopped. Moving, copying and saving keep redo available. A new edit discards the redo branch. F2 saves the current score, and a successful load starts a fresh history. History stays in RAM for up to 32 edits or 32 stored patterns, whichever fills first. A bank clear uses 16 stored patterns.
+**Move a phrase.** Press 1, then Right and Down twice to select two lanes by three rows. F9 copies the highlighted cells, including rests, velocities and sound locks. Move to the destination, optionally changing patterns with Page Down. F10 replaces cells from the top left and selects the pasted block. Press equals to raise it a semitone, then Escape to resume note entry. If a paste would run off the grid or a pitch would leave MIDI 0–127, the entire edit is cancelled. Block operations leave pattern timing and ByteBus automation alone. Whole-pattern copies include both. Each block edit is one undo step.
+
+**Undo and redo.** A and F work from the grid. In the order editor they still enter pattern IDs. Accepting an order or tempo, pasting, clearing a pattern or clearing the whole bank counts as one edit. Notes, locks, timing, lane levels and mutes are reversible too. Undoing or redoing a bank clear leaves playback stopped. Moving, copying and saving keep redo available. A new edit discards the redo branch. F2 saves the current score, and a successful load starts a fresh history. History stays in RAM for up to 32 edits or 32 stored patterns, whichever fills first. Each block edit uses one pattern slot. A bank clear uses 16 stored patterns.
 
 Each volume holds one tracker project. The grid's F2 alternates between `SCOREA.LVT` and `SCOREB.LVT` and checks readback. F4 checks the version, CRC and contents, then recovers the newest valid generation. LVT1 stores sixteen 16-row patterns, the order, tempo, fill, ByteBus words, mixer, lane patches and all eight per-step sound locks. Gate, swing and lock values use whole percentages. Shell F2 still saves `LIVE.CFG`, a control snapshot for the router and mixer. Use tracker F2 to preserve music. Only use trusted boot media. Loaded config scripts can issue instrument commands including routing changes.
 

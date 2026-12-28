@@ -53,7 +53,7 @@ if data.count(marker) != 1:
 Path('modified.efi').write_bytes(data.replace(marker, b'USB TRACKER READX'))
 PY
 modes=(signed unsigned modified)
-if [[ "$profile" == workstation-release ]]; then modes+=(unsupported cutout nocodec stall); fi
+if [[ "$profile" == workstation-release ]]; then modes+=(blocks unsupported cutout nocodec stall); fi
 for mode in "${modes[@]}"; do
     controller=intel-hda
     if [[ $mode == unsupported ]]; then controller=ich9-intel-hda; fi
@@ -79,7 +79,18 @@ for mode in "${modes[@]}"; do
       fi
       echo "screendump $mode.ppm"
       sleep .5
-      if [[ $mode == unsupported || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
+      if [[ $mode == blocks ]]; then
+          # Make a phrase with a lock and a rest, then select it backwards.
+          for key in f12 f12 z x c home bracket_right equal right v down b up 1 left up up f9 \
+              right right down down down down f10 equal slash; do
+              echo "sendkey $key"; sleep .24
+          done
+          echo "screendump block.ppm"
+          # Cut the transposed copy, move to pattern 1 and reverse both pitch changes.
+          for key in f2 backspace pgdn f10 minus comma a f f2 f3 f10; do
+              echo "sendkey $key"; sleep .4
+          done
+      elif [[ $mode == unsupported || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
           if [[ $mode == cutout || $mode == stall ]]; then
               echo "sendkey apostrophe"; sleep .5
               echo "sendkey f5"; sleep 1
@@ -128,7 +139,7 @@ for mode in "${modes[@]}"; do
       -device usb-kbd,bus=xhci.0 -audiodev none,id=hda0 -device "$controller" \
       "${codec[@]}" > "$mode.monitor"
     mdir -i "$disk" ::/ > "$mode.dir"
-    if [[ $mode == signed || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
+    if [[ $mode == signed || $mode == blocks || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
         mtype -i "$disk" ::/LEV0001.TXT > "$mode.log"
         grep 'HDA owned BAR0 verified' "$mode.log"
         grep 'HDA teardown idle=true master_off=true flushed=true released=true restored=true closed=true' "$mode.log"
@@ -144,6 +155,42 @@ for mode in "${modes[@]}"; do
             echo "Unexpected hardware access" >&2
             exit 1
         fi
+    elif [[ $mode == blocks ]]; then
+        for slot in A B; do
+            mcopy -i "$disk" "::/SCORE$slot.LVT" "block$slot.lvt"
+        done
+        python3 - <<'PY'
+from pathlib import Path
+import zlib
+
+def read(slot, generation):
+    data = Path(f"block{slot}.lvt").read_bytes()
+    assert data[:4] == b"LVT1" and int.from_bytes(data[4:8], "little") == generation
+    assert zlib.crc32(data[:-4]) == int.from_bytes(data[-4:], "little")
+    return data
+
+def block(data, pattern, lane, row):
+    start = 13 + data[12] + 8 * (1 + 8 + 8 * 4)
+    stride = 2 + 8 * 13
+    result = []
+    for r in range(row, row + 3):
+        pos = start + pattern * (2 + 16 * stride) + 2 + r * stride + 2 + lane * 13
+        result.extend((data[pos:pos+13], data[pos+13:pos+26]))
+    return result
+
+a, b = read("A", 1), read("B", 2)
+original = block(a, 0, 0, 0)
+assert [n[0] & 127 if n[0] & 128 else None for n in original] == [60,65,62,None,64,67]
+assert original[0][4] == 2
+moved = block(a, 0, 2, 4)
+for old, new in zip(original, moved):
+    assert new[0] == old[0] + (13 if old[0] & 128 else 0)
+    assert new[1:] == old[1:]
+assert block(b, 0, 0, 0) == original
+assert block(b, 0, 2, 4) == [original[3]] * 6
+assert block(b, 1, 0, 0) == original
+print("Verified 2x3 block copy, cut, cross-pattern paste, locks, rests and +/-13 semitones")
+PY
     elif [[ $mode == cutout ]]; then
         grep 'Manual monitor cutout' cutout.log
         grep -E 'monitor_peak=[1-9]' cutout.log

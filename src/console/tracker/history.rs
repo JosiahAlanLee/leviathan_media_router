@@ -19,7 +19,7 @@ pub(super) struct PatternData {
 }
 
 impl PatternData {
-    fn capture(p: &leviathan_core::Pattern) -> Self {
+    pub(super) fn capture(p: &leviathan_core::Pattern) -> Self {
         let mut notes = Vec::with_capacity(p.lanes.len() * 16);
         for lane in &p.lanes {
             notes.extend_from_slice(&lane[..16]);
@@ -30,6 +30,15 @@ impl PatternData {
             rate: p.rate,
             swing: p.swing,
         }
+    }
+
+    pub(super) fn paste(&self, p: &mut leviathan_core::Pattern) {
+        for (lane, notes) in p.lanes.iter_mut().zip(self.notes.chunks_exact(16)) {
+            lane[..16].copy_from_slice(notes);
+        }
+        p.automation[..16].copy_from_slice(&self.automation);
+        p.rate = self.rate;
+        p.swing = self.swing;
     }
 
     fn matches(&self, p: &leviathan_core::Pattern) -> bool {
@@ -55,6 +64,7 @@ impl PatternData {
 #[derive(Debug)]
 pub(super) enum Value {
     Note(NoteCell),
+    Block(block::Block),
     Timing(PlaybackRate, f32),
     Level(i32),
     Audible(bool),
@@ -72,6 +82,7 @@ type Cursor = (usize, usize, usize);
 impl Value {
     fn weight(&self) -> usize {
         match self {
+            Self::Block(_) => 1,
             Self::Patterns { data, .. } => data.len(),
             _ => 0,
         }
@@ -80,6 +91,7 @@ impl Value {
     fn changed(&self, d: &Dsp, (p, l, r): Cursor) -> bool {
         let pat = &d.patterns[p];
         match self {
+            Self::Block(b) => b.changed(pat),
             Self::Note(n) => *n != pat.lanes[l][r],
             Self::Timing(rate, swing) => *rate != pat.rate || *swing != pat.swing,
             Self::Level(v) => *v != d.lane_snapshot(l).unwrap().level_millis,
@@ -103,6 +115,7 @@ impl Value {
             *saved = current;
         }
         match self {
+            Self::Block(b) => b.exchange(&mut d.patterns[p]),
             Self::Note(n) => swap(n, &mut d.patterns[p].lanes[l][r]),
             Self::Timing(rate, swing) => {
                 swap(rate, &mut d.patterns[p].rate);
@@ -169,7 +182,7 @@ impl Editor {
         let pat = &d.patterns[p];
         Some(match key {
             F7 => Value::Audible(d.audible_mask() & (1 << l) != 0),
-            F10 if self.timing.is_none() => return None,
+            F10 if self.clipboard.is_none() => return None,
             F8 | F10 | F12 => {
                 let all = key == F12;
                 let range = if all { 0..BOOT_PATTERN_COUNT } else { p..p + 1 };
@@ -264,6 +277,83 @@ mod tests {
                     .input(key, &mut self.dsp, &mut self.disk, &mut self.console));
             }
         }
+    }
+
+    #[test]
+    fn reverse_selection_cut_paste_and_history() {
+        let mut s = Session::new();
+        s.press(&[
+            F12,
+            F12,
+            Char(b'z'),
+            Char(b'x'),
+            Home,
+            Char(b']'),
+            Char(b'='),
+            Right,
+            Down,
+            Char(b'1'),
+            Up,
+            Left,
+        ]);
+        let n = s.dsp.patterns[0].lanes[0][0];
+        assert!(n.lock.has_param(1));
+        let area = s.editor.selection().unwrap();
+        assert_eq!((area.width, area.height), (2, 2));
+        // Selecting at the grid edge must not wrap to the opposite corner.
+        s.press(&[Left, Up, Backspace]);
+        assert!(!s.dsp.patterns[0].lanes[0][0].active);
+        s.press(&[UNDO]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][0], n);
+        s.press(&[REDO, PageDown, Right, Down, F10]);
+        assert_eq!(s.dsp.patterns[1].lanes[1][1], n);
+        assert_eq!(s.dsp.patterns[1].lanes[1][2].midi, 62);
+        s.press(&[Char(b'/'), Char(b'-')]);
+        assert_eq!(s.dsp.patterns[1].lanes[1][1], NoteCell { midi: 71, ..n });
+        assert_eq!(s.dsp.patterns[1].lanes[2][1], NoteCell::default());
+        s.press(&[UNDO, UNDO, UNDO]);
+        assert!(!s.dsp.patterns[1].lanes[1][1].active);
+        s.press(&[REDO, REDO, REDO]);
+        assert_eq!(s.dsp.patterns[1].lanes[1][1], NoteCell { midi: 71, ..n });
+    }
+
+    #[test]
+    fn block_range_failures_are_atomic() {
+        let mut s = Session::new();
+        s.press(&[F12, F12, Char(b'z'), Char(b'x'), Home]);
+        s.dsp.patterns[0].lanes[0][1].midi = 127;
+        let old = PatternData::capture(&s.dsp.patterns[0]);
+        let counts = s.editor.history.counts();
+        s.press(&[Char(b'1'), Down, Right, Char(b'='), Char(b'/')]);
+        assert!(old.matches(&s.dsp.patterns[0]));
+        s.press(&[F9, End, F10, Home, Left, F10]);
+        assert!(old.matches(&s.dsp.patterns[0]));
+        assert_eq!(s.editor.history.counts(), counts);
+        s.dsp.patterns[0].lanes[0][1].midi = 0;
+        s.press(&[Right, Char(b'1'), Down, Char(b','), Char(b'-'), Escape]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][0].midi, 60);
+        assert_eq!(s.editor.history.counts(), counts);
+        assert!(s.editor.visible() && s.editor.selection().is_none());
+    }
+
+    #[test]
+    fn block_paste_overlaps_and_preserves_automation() {
+        let mut s = Session::new();
+        s.press(&[F12, F12, Char(b'z'), Char(b'x'), Char(b'c'), Home]);
+        s.dsp.patterns[0].automation[1].byte_word = 42;
+        s.dsp.patterns[0].swing = 0.65;
+        s.press(&[Char(b'1'), Down, F9, Down, F10]);
+        let p = &s.dsp.patterns[0];
+        assert_eq!(p.lanes[0][1].midi, 60);
+        assert_eq!(p.lanes[0][2].midi, 62);
+        assert_eq!(p.automation[1].byte_word, 42);
+        assert_eq!(p.swing, 0.65);
+        s.press(&[Delete, Right, F10]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][1], NoteCell::default());
+        assert_eq!(s.dsp.patterns[0].lanes[1][1].midi, 60);
+        s.press(&[Escape, F9, PageDown, F10]);
+        assert_eq!(s.dsp.patterns[1].automation[1].byte_word, 42);
+        assert_eq!(s.dsp.patterns[1].swing, 0.65);
     }
 
     #[test]
