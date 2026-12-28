@@ -141,6 +141,8 @@ The offline app keeps UEFI services active, uses the firmware console for keyboa
 
 #### HP headphone trial
 
+See the [physical HP test results](docs/hp-usb-test.md) for the tested binary, codec readbacks and remaining audio limitations.
+
 The HP 15-f033wm test build uses `bash scripts/build_uefi.sh l14-sse2` and `target/uefi/leviathan-l14-sse2-usb.zip`. It requires Python 3, rust-src and a Rust toolchain supporting unstable target specs and build-std. The test here used Rust 1.100 with `RUSTC_BOOTSTRAP=1` for the build command. The script derives a native SSE2 target from the compiler's own UEFI target and rebuilds core and alloc for the same ABI. The stock l14 target remains available.
 
 On the HP with Realtek 10ec:0282 and subsystem 103c:21dd, the jack starts muted at 0%. Leave headphones disconnected during diagnosis. Use a separate recorder or line meter with monitoring off. The [Linux ALC282 initialization](https://github.com/torvalds/linux/blob/v6.12/sound/pci/hda/patch_realtek.c#L3255-L3289) documents the amplifier timing. On Bay Trail 8086:0f04 the driver checks DMA coherency before starting the stream ([Linux HDA reference](https://github.com/torvalds/linux/blob/v6.12/sound/pci/hda/hda_intel.c#L391-L406)). The laptop DMA buffer spans 32 blocks (42.7 ms).
