@@ -3,12 +3,26 @@
 # Exercise OVMF Secure Boot on throwaway copies. No host drives, NIC or audio.
 set -euo pipefail
 umask 077
-cd "$(dirname "$0")/../target/uefi/private"
+cd "$(dirname "$0")/.."
+repo=$PWD
+profile=${1:-l14-sse2}
+case "$profile" in
+  l14-sse2) cd target/uefi/private ;;
+  workstation-release) cd target/uefi/private-workstation-release ;;
+  *) echo "Unknown profile" >&2; exit 2 ;;
+esac
 p=${RNET_VM_PREFIX:-/usr}
 export PATH="$p/bin:$PATH"
 fw=${OVMF_DIR:-$p/share/OVMF}
 sha256sum -c SHA256SUMS
 sbverify --cert db.pem BOOTX64.EFI
+if [[ "$profile" == workstation-release ]]; then
+    python3 "$repo/scripts/workstation_inventory.py" BOOTX64.EFI db.pem
+    if grep -aqE 'Shell/Files|F3 shell|SHELL: STATUS|HDA_PIN_MUX|NET_CFG|HDA_DUMP|K/L check|AUTORUN.CFG' BOOTX64.EFI; then
+        echo "Unexpected development command marker" >&2
+        exit 1
+    fi
+fi
 run=$(mktemp -d "$PWD/test.XXXXXX")
 echo "Evidence: $run"
 cd "$run"
@@ -47,12 +61,23 @@ for mode in signed unsigned modified; do
       echo "screendump $mode.ppm"
       sleep .5
       if [[ $mode == signed ]]; then
-          echo "sendkey f5"; sleep 3
-          for key in spc f3 f10 f10; do echo "sendkey $key"; sleep .5; done
+          if [[ "$profile" == workstation-release ]]; then
+              # Cancel shutdown, edit, save, reload and loop before recording a take.
+              for key in f3 esc z f2 f4 f4 f5; do echo "sendkey $key"; sleep .45; done
+              sleep 2
+              echo "sendkey spc"; sleep .6
+              echo "sendkey p"; sleep 11
+              echo "screendump take.ppm"; sleep .5
+              echo "sendkey f3"; sleep .6
+              echo "sendkey f10"; sleep .5
+          else
+              echo "sendkey f5"; sleep 3
+              for key in spc f3 f10 f10; do echo "sendkey $key"; sleep .5; done
+          fi
       else
           echo quit
       fi
-    } | timeout 25 qemu-system-x86_64 -L "$p/share/qemu" \
+    } | timeout 45 qemu-system-x86_64 -L "$p/share/qemu" \
       -machine q35,accel=kvm,smm=on -global driver=cfi.pflash01,property=secure,value=on \
       -cpu host -m 256 -nodefaults -no-reboot -display none -monitor stdio \
       -serial "file:$mode.serial" -nic none \
@@ -69,6 +94,22 @@ for mode in signed unsigned modified; do
         grep 'USB TRACKER READY audio=true' signed.log
         grep -E 'music_blocks=[1-9]' signed.log
         grep 'USB power off' signed.log
+        if [[ "$profile" == workstation-release ]]; then
+            grep 'PROFILE workstation-release tracker-only' signed.log
+            grep 'monitor_peak=0' signed.log
+            mcopy -i "$disk" ::/SCOREA.LVT .
+            mcopy -i "$disk" ::/TAKE00.WAV .
+            python3 - <<'PY'
+from pathlib import Path
+import wave
+if not Path("SCOREA.LVT").read_bytes().startswith(b"LVT1"):
+    raise SystemExit("Missing tracker score header")
+with wave.open("TAKE00.WAV") as wav:
+    if wav.getparams()[:3] != (2, 2, 48000) or not any(wav.readframes(wav.getnframes())):
+        raise SystemExit("Expected non-silent stereo PCM")
+    print("Recorded frames:", wav.getnframes())
+PY
+        fi
     else
         if grep -q 'LEV0001' "$mode.dir"; then echo "Unexpected $mode boot"; exit 1; fi
         grep -aiE 'failed to (load|start) Boot[[:xdigit:]]+ .*USB.*: (Access Denied|Security Violation)' "$mode.serial"

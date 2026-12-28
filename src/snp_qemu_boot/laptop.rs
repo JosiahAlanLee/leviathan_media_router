@@ -4,7 +4,10 @@
 use super::*;
 use leviathan_efi::console::{tracker::Editor, ConsoleKey};
 
-use leviathan_efi::hda::{HdaDumpFilter, HDA_QUANTUM_FRAMES};
+#[cfg(not(feature = "workstation-release"))]
+use leviathan_efi::hda::HdaDumpFilter;
+use leviathan_efi::hda::HDA_QUANTUM_FRAMES;
+const RELEASE: bool = cfg!(feature = "workstation-release");
 use rnet_efi::uefi_ffi::{EfiBootServices, GopFbInfo};
 
 use leviathan_efi::fat_fs::FatFsError;
@@ -38,6 +41,58 @@ impl SessionVolume<'_> {
     }
 }
 
+// Only fixed tracker slots and recorder-generated take names are session files.
+fn project_path(path: &str) -> bool {
+    matches!(path, "/SCOREA.LVT" | "/SCOREB.LVT")
+        || matches!(
+            path.as_bytes(),
+            [
+                b'/',
+                b'T',
+                b'A',
+                b'K',
+                b'E',
+                b'0'..=b'9',
+                b'0'..=b'9',
+                b'.',
+                b'W',
+                b'A',
+                b'V'
+            ]
+        )
+}
+#[cfg(all(test, feature = "workstation-release"))]
+#[test]
+fn restricted_disk() {
+    let mut disk = MemFatVolume::new();
+    let mut diag = Diagnostics::default();
+    let mut turn = Turn::default();
+    with_disk(None, &mut disk, false, &mut diag, &mut turn, |v| {
+        for path in ["/SCOREA.LVT", "/SCOREB.LVT", "/TAKE00.WAV", "/TAKE99.WAV"] {
+            v.write_file(path, b"x").unwrap();
+            assert_eq!(v.read_file(path, &mut [0]), Ok(1));
+            assert!(v.delete_path(path).is_err());
+        }
+        for path in [
+            "/LIVE.CFG",
+            "/LEV0008.TXT",
+            "/EFI/BOOT/BOOTX64.EFI",
+            "/TAKE0X.WAV",
+            "/TAKE00.WAV/../X",
+        ] {
+            assert!(v.write_file(path, b"x").is_err());
+            assert!(v.read_file(path, &mut [0]).is_err());
+        }
+        assert!(v.mkdir("/X").is_err());
+        assert!(v
+            .list_dir("/", &mut [FatDirEntry::empty(); MAX_DIR_ENTRIES])
+            .is_err());
+    });
+    assert!(leviathan_efi::fat_fs::is_protected_boot_path(
+        "/lev0008.txt"
+    ));
+}
+
 impl FatVolume for SessionVolume<'_> {
     fn available(&self) -> bool {
         !self.busy
@@ -50,18 +105,33 @@ impl FatVolume for SessionVolume<'_> {
         path: &str,
         out: &mut [FatDirEntry; MAX_DIR_ENTRIES],
     ) -> Result<usize, FatFsError> {
+        if RELEASE {
+            return Err(FatFsError::ReadOnlyOrDenied);
+        }
         self.access()?.list_dir(path, out)
     }
     fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, FatFsError> {
+        if RELEASE && !project_path(path) {
+            return Err(FatFsError::ReadOnlyOrDenied);
+        }
         self.access()?.read_file(path, out)
     }
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), FatFsError> {
+        if RELEASE && !project_path(path) {
+            return Err(FatFsError::ReadOnlyOrDenied);
+        }
         self.access()?.write_file(path, data)
     }
     fn mkdir(&mut self, path: &str) -> Result<(), FatFsError> {
+        if RELEASE {
+            return Err(FatFsError::ReadOnlyOrDenied);
+        }
         self.access()?.mkdir(path)
     }
     fn delete_path(&mut self, path: &str) -> Result<(), FatFsError> {
+        if RELEASE {
+            return Err(FatFsError::ReadOnlyOrDenied);
+        }
         self.access()?.delete_path(path)
     }
 }
@@ -214,21 +284,24 @@ unsafe fn audio(bs: &EfiBootServices, sink: &mut Sink) -> Option<HdaController> 
         }
     };
     hda.set_pci_scan_report(scan);
-    let mut report = alloc::string::String::new();
-    hda.topology()
-        .format_dump(HdaDumpFilter::All, "HDA_DUMP", &mut report);
-    for line in report.lines() {
-        sink.log(format_args!("{line}"));
-    }
-    for i in 0..usize::from(hda.topology().pin_len) {
-        let pin = hda.topology().pins[i];
-        let (ctl, eapd) = hda.read_pin_enables(pin, |us| unsafe {
-            let _ = (bs.stall)(us as usize);
-        });
-        sink.log(format_args!(
-            "HDA readback nid={:#04x} ctl={ctl:x?} eapd={eapd:x?}",
-            pin.nid
-        ));
+    #[cfg(not(feature = "workstation-release"))]
+    {
+        let mut report = alloc::string::String::new();
+        hda.topology()
+            .format_dump(HdaDumpFilter::All, "HDA_DUMP", &mut report);
+        for line in report.lines() {
+            sink.log(format_args!("{line}"));
+        }
+        for i in 0..usize::from(hda.topology().pin_len) {
+            let pin = hda.topology().pins[i];
+            let (ctl, eapd) = hda.read_pin_enables(pin, |us| unsafe {
+                let _ = (bs.stall)(us as usize);
+            });
+            sink.log(format_args!(
+                "HDA readback nid={:#04x} ctl={ctl:x?} eapd={eapd:x?}",
+                pin.nid
+            ));
+        }
     }
     let t = hda.topology();
     if scan
@@ -343,6 +416,7 @@ pub(super) unsafe fn run(
     let mut dsp = BareMetalDspEngine::new_boot_demo();
     let mut tracker = Editor::default();
     let mut console = WorkstationConsole::new(Some(fb));
+    #[cfg(not(feature = "workstation-release"))]
     let mut router = DualFabricRouter::new(RouterConfig {
         control_ip: CoreIpv4::from(CTRL_VM_IP),
         bytebus_port: DEFAULT_BYTEBUS_PORT,
@@ -355,11 +429,14 @@ pub(super) unsafe fn run(
         control_prf_secret: [0; 16],
     })
     .expect("offline router defaults");
-    router.set_offline(true);
-    if let Some(card) = &hda {
-        router.set_hda_topology(*card.topology())
+    #[cfg(not(feature = "workstation-release"))]
+    {
+        router.set_offline(true);
+        if let Some(card) = &hda {
+            router.set_hda_topology(*card.topology())
+        }
+        console.reload_browser(vol);
     }
-    console.reload_browser(vol);
     tracker.start_workstation(&mut dsp, vol);
     let hp = hda.as_ref().is_some_and(|c| {
         leviathan_efi::hda::hp15_headphones(
@@ -367,7 +444,7 @@ pub(super) unsafe fn run(
             c.topology().active_subsystem_id,
         )
     });
-    let mut gain = if hp { 0u8 } else { 4 };
+    let mut gain = if RELEASE || hp { 0u8 } else { 4 };
     let mut jack_open = false;
     let mut opens = 0u32;
     let mut closes = 0u32;
@@ -392,12 +469,17 @@ pub(super) unsafe fn run(
     let mut started = false;
     let mut muted = false;
     let mut off = false;
+    #[cfg(feature = "workstation-release")]
+    let mut power_deadline = 0u64;
     let mut last_ui = 0;
     let mut diag = Diagnostics::default();
     let mut turn = Turn::default();
     let mut soft_us = 0u64;
     let mut no_progress = 0usize;
     let mut monitor_peak = 0u16;
+    if RELEASE {
+        sink.log(format_args!("PROFILE workstation-release tracker-only"));
+    }
     sink.log(format_args!(
         "USB TRACKER READY audio={} ports=0 score_bpm_tenths={} stopped=true",
         hda.is_some(),
@@ -525,9 +607,34 @@ pub(super) unsafe fn run(
         }
         let xruns = hda.as_ref().map_or(saved_xruns, HdaController::xruns);
         let timing = dsp.audio_timing(xruns);
+        #[cfg(not(feature = "workstation-release"))]
         let word = dsp.local_word();
+        #[cfg(not(feature = "workstation-release"))]
         let stats = QEMU_HEAP.stats();
+        #[cfg(feature = "workstation-release")]
+        if off && now >= power_deadline {
+            off = false;
+            tracker.power_prompt(&mut console, false);
+        }
         if let Some(key) = unsafe { poll_con_in_key(input) } {
+            #[cfg(feature = "workstation-release")]
+            {
+                if off {
+                    if key == ConsoleKey::F10 {
+                        break;
+                    }
+                    off = false;
+                    tracker.power_prompt(&mut console, false);
+                    if key != ConsoleKey::Char(92) {
+                        continue;
+                    }
+                } else if key == ConsoleKey::F3 && tracker.can_power_off() {
+                    off = true;
+                    power_deadline = now.saturating_add(5_000_000);
+                    tracker.power_prompt(&mut console, true);
+                    continue;
+                }
+            }
             if key == ConsoleKey::Char(92) && hda.is_some() {
                 if let Some(mut card) = hda.take() {
                     saved_xruns = card.xruns();
@@ -536,17 +643,26 @@ pub(super) unsafe fn run(
                 gain = 0;
                 muted = true;
                 sink.log(format_args!("Manual monitor cutout"));
-            } else if console.key_activity(&mut router, now) {
-                tracker.cancel_confirmation();
-                off = false;
-            } else if !tracker.visible() && key == ConsoleKey::F10 {
-                if off {
-                    break;
-                }
-                off = true;
-                console.push_log_line("F10 again to power off. Save first. Any other key cancels.");
             } else {
-                off = false;
+                #[cfg(not(feature = "workstation-release"))]
+                {
+                    if console.key_activity(&mut router, now) {
+                        tracker.cancel_confirmation();
+                        off = false;
+                        continue;
+                    }
+                    if !tracker.visible() && key == ConsoleKey::F10 {
+                        if off {
+                            break;
+                        }
+                        off = true;
+                        console.push_log_line(
+                            "F10 again to power off. Save first. Any other key cancels.",
+                        );
+                        continue;
+                    }
+                    off = false;
+                }
                 match key {
                     ConsoleKey::Char(b' ') if check_start.is_some() && !dsp.playing() => {
                         check_pos = CHECK_FRAMES;
@@ -554,7 +670,8 @@ pub(super) unsafe fn run(
                         tracker.cancel_confirmation();
                     }
                     ConsoleKey::Char(ch @ (b'k' | b'K' | b'l' | b'L'))
-                        if (hp || ch.eq_ignore_ascii_case(&b'k'))
+                        if !RELEASE
+                            && (hp || ch.eq_ignore_ascii_case(&b'k'))
                             && tracker.visible()
                             && !dsp.playing()
                             && hda.is_some() =>
@@ -580,6 +697,7 @@ pub(super) unsafe fn run(
                                     muted = true;
                                     break 'check;
                                 }
+                                #[cfg(not(feature = "workstation-release"))]
                                 router.set_hda_topology(*card.topology());
                                 second = want_second;
                             }
@@ -606,6 +724,9 @@ pub(super) unsafe fn run(
                     _ => {
                         let blocked =
                             with_disk(hda.as_mut(), vol, busy, &mut diag, &mut turn, |disk| {
+                                #[cfg(feature = "workstation-release")]
+                                tracker.input(key, &mut dsp, disk, &mut console);
+                                #[cfg(not(feature = "workstation-release"))]
                                 if !tracker.input(key, &mut dsp, disk, &mut console) {
                                     console.handle_key(
                                         key,
@@ -619,7 +740,7 @@ pub(super) unsafe fn run(
                                     );
                                 }
                             });
-                        if blocked {
+                        if !RELEASE && blocked {
                             console.push_log_line("USB busy: stop playback, wait for silence and retry. F5 refreshes files.");
                         }
                     }
@@ -654,9 +775,11 @@ pub(super) unsafe fn run(
                 } else {
                     closes += 1;
                 }
+                #[cfg(not(feature = "workstation-release"))]
                 router.set_hda_topology(*card.topology());
             }
         }
+        #[cfg(not(feature = "workstation-release"))]
         if let (Some(card), Some(ov)) = (&mut hda, router.pop_pending_hda_override()) {
             // The HP monitor owns the jack. Shell overrides must not bypass mute.
             if hp {
@@ -676,6 +799,7 @@ pub(super) unsafe fn run(
         turn.controls = ui_start.saturating_sub(now + turn.audio + turn.usb);
         turn.playing = dsp.playing();
         turn.check = check_start.is_some();
+        #[cfg(not(feature = "workstation-release"))]
         let _ = console.poll_idle_blank(&mut router, now);
         if !console.is_screen_blanked()
             && (console.is_ui_dirty() || now.saturating_sub(last_ui) >= 100_000)
@@ -691,6 +815,7 @@ pub(super) unsafe fn run(
                     jack_open,
                 );
             } else {
+                #[cfg(not(feature = "workstation-release"))]
                 console.refresh_shadow_grid(&router, &dsp, 0, word, timing, stats, now);
             }
             last_ui = now;
@@ -825,6 +950,7 @@ fn busy_disk_preserves_files_and_cached_navigation() {
             assert!(v
                 .list_dir("/", &mut [FatDirEntry::empty(); MAX_DIR_ENTRIES])
                 .is_err());
+            assert!(v.read_file("/SCOREA.LVT", &mut [0; 2]).is_err());
             assert!(v.read_file("/OLD", &mut [0; 2]).is_err());
             assert!(v.write_file("/OLD", b"no").is_err());
             assert!(v.mkdir("/NEW").is_err());

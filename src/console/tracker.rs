@@ -61,6 +61,21 @@ impl Editor {
     pub fn cancel_confirmation(&mut self) {
         self.confirm = None;
     }
+    #[cfg(feature = "workstation-release")]
+    pub fn power_prompt(&mut self, c: &mut WorkstationConsole, armed: bool) {
+        self.confirm = None;
+        self.msg = if armed {
+            "Power off without saving? F10 confirms. Any other key cancels."
+        } else {
+            ""
+        };
+        c.ui_dirty = true;
+    }
+    #[cfg(feature = "workstation-release")]
+    pub fn can_power_off(&self) -> bool {
+        !self.rec.active() && self.order.is_none()
+    }
+
     pub fn visible(&self) -> bool {
         self.open
     }
@@ -79,6 +94,14 @@ impl Editor {
             }
             return true;
         }
+        #[cfg(feature = "workstation-release")]
+        if key == F3 {
+            self.open = true;
+            self.confirm = None;
+            c.ui_dirty = true;
+            return true;
+        }
+        #[cfg(not(feature = "workstation-release"))]
         if key == F3 {
             self.open = !self.open;
             self.follow = false;
@@ -140,6 +163,9 @@ impl Editor {
         let (p, l, r) = (self.pat, self.lane, self.row);
         let cell = &mut d.patterns[p].lanes[l][r];
         match key {
+            #[cfg(feature = "workstation-release")]
+            Escape => self.follow = false,
+            #[cfg(not(feature = "workstation-release"))]
             Escape => {
                 self.open = false;
                 if vol.available() {
@@ -538,6 +564,15 @@ impl Editor {
         text!(25,1,main,dark,"Z S X D C V G B H N J M   /   Q 2 W 3 E R 5 T 6 Y 7 U      , / octave     0 step     . skip");
         text!(26,1,main,dark,"Arrows move   PgUp/Dn pattern   Tab field   - = change   [ ] lock slot   9 unlock   Del erase");
         text!(27,1,main,dark,"Space run/pause    F5 loop    F6 play song once    F7 mute    F9 copy   F10 paste    F11 order");
+        #[cfg(feature = "workstation-release")]
+        text!(
+            28,
+            1,
+            accent,
+            dark,
+            "F2 save song   F4 load   F3 power   F8 clear pattern   F12 clear bank   P record WAV"
+        );
+        #[cfg(not(feature = "workstation-release"))]
         text!(
             28,
             1,
@@ -552,6 +587,22 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::fat_fs::MemFatVolume;
+
+    #[cfg(feature = "workstation-release")]
+    #[test]
+    fn tracker_only_navigation() {
+        let mut c = WorkstationConsole::new(None);
+        let mut ed = Editor::default();
+        let mut d = Dsp::new_boot_demo();
+        let mut disk = MemFatVolume::new();
+        ed.start_workstation(&mut d, &mut disk);
+        for k in [F3, Escape, F11, Escape, F2, F4, F4] {
+            assert!(ed.input(k, &mut d, &mut disk, &mut c));
+            assert!(ed.visible());
+            assert_eq!(ed.can_power_off(), k != F11);
+        }
+        assert_eq!(ed.msg, "Score restored. F6 to play.");
+    }
 
     #[test]
     fn keyboard_round_trip() {

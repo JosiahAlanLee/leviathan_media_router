@@ -22,12 +22,32 @@
 
 extern crate alloc;
 
+#[cfg(all(
+    feature = "workstation-release",
+    any(feature = "hardware", feature = "snp-qemu")
+))]
+compile_error!("workstation-release requires --no-default-features without router features");
+
+#[cfg(all(target_os = "uefi", feature = "workstation-release"))]
+mod workstation_inventory {
+    #[used]
+    #[no_mangle]
+    #[link_section = ".sbom"]
+    static WORKSTATION_SBOM: [u8; include_bytes!(env!("WS_SBOM")).len()] =
+        *include_bytes!(env!("WS_SBOM"));
+    #[used]
+    #[no_mangle]
+    #[link_section = ".sbomsig"]
+    static WORKSTATION_SIGNATURE: [u8; include_bytes!(env!("WS_SIGNATURE")).len()] =
+        *include_bytes!(env!("WS_SIGNATURE"));
+}
+
 #[cfg(all(target_os = "uefi", not(target_arch = "x86_64")))]
 compile_error!("leviathan-efi targets x86_64 UEFI.");
 
 #[cfg(all(
     any(target_os = "uefi", feature = "host-check"),
-    feature = "snp-qemu",
+    any(feature = "snp-qemu", feature = "l14"),
     not(feature = "hardware")
 ))]
 pub mod snp_qemu_boot {
@@ -314,18 +334,20 @@ pub mod snp_qemu_boot {
                 HEAP_PAGES,
                 &mut heap_phys,
             ) != EFI_SUCCESS
-                || (bs.allocate_pages)(
-                    EFI_ALLOCATE_ANY_PAGES,
-                    EFI_LOADER_DATA,
-                    HDA_DMA_PAGES,
-                    &mut hda_dma_phys,
-                ) != EFI_SUCCESS
-                || (bs.allocate_pages)(
-                    EFI_ALLOCATE_ANY_PAGES,
-                    EFI_LOADER_DATA,
-                    2,
-                    &mut snp_tx_pages,
-                ) != EFI_SUCCESS
+                || !LAPTOP
+                    && (bs.allocate_pages)(
+                        EFI_ALLOCATE_ANY_PAGES,
+                        EFI_LOADER_DATA,
+                        HDA_DMA_PAGES,
+                        &mut hda_dma_phys,
+                    ) != EFI_SUCCESS
+                || !LAPTOP
+                    && (bs.allocate_pages)(
+                        EFI_ALLOCATE_ANY_PAGES,
+                        EFI_LOADER_DATA,
+                        2,
+                        &mut snp_tx_pages,
+                    ) != EFI_SUCCESS
             {
                 sink.log(format_args!("[LEV-EFI] FAIL AllocatePages"));
                 return 2;
@@ -1312,7 +1334,7 @@ pub mod snp_qemu_boot {
         }
         let is_diag = tag_slice == b"ARRNET-DIAG-1";
         let is_live = tag_slice == b"LEVIATHAN-LIVE-1";
-        if !is_diag && !is_live {
+        if !is_live && (!is_diag || LAPTOP) {
             unsafe {
                 let _ = ((*root).close)(root);
             }

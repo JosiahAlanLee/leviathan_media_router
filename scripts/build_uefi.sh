@@ -11,6 +11,7 @@ export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
 
 target="x86_64-unknown-uefi"
 mode="${1:-snp-qemu}"
+profile=efi
 
 case "$mode" in
   snp-qemu)
@@ -33,18 +34,32 @@ case "$mode" in
     tag_text="LEVIATHAN-LIVE-1"
     features=(--features l14)
     ;;
+  workstation-release)
+    name=leviathan-workstation-release
+    tag_text="LEVIATHAN-LIVE-1"
+    profile=workstation-release
+    features=(--no-default-features --features workstation-release)
+    keys="${XDG_DATA_HOME:-$HOME/.local/share}/leviathan-efi/dev-signing"
+    mkdir -p target/uefi
+    export WS_SBOM="$PWD/target/uefi/workstation.spdx.json"
+    export WS_SIGNATURE="$WS_SBOM.p7s"
+    python3 scripts/workstation_inventory.py > "$WS_SBOM"
+    openssl cms -sign -binary -md sha256 -in "$WS_SBOM" -outform DER -out "$WS_SIGNATURE" \
+      -signer "$keys/db.pem" -inkey "$keys/db.key" -nosmimecap -nocerts
+    export RUSTFLAGS="$RUSTFLAGS -C link-arg=/include:WORKSTATION_SBOM -C link-arg=/include:WORKSTATION_SIGNATURE"
+    ;;
   hardware)
     name="leviathan-router-hw"
     tag_text="LEVIATHAN-LIVE-1"
     features=(--no-default-features --features hardware)
     ;;
   *)
-    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|l14|l14-sse2|hardware]" >&2
+    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|l14|l14-sse2|workstation-release|hardware]" >&2
     exit 2
     ;;
 esac
 
-if [[ "$mode" == l14-sse2 ]]; then
+if [[ "$mode" == l14-sse2 || "$mode" == workstation-release ]]; then
   # Rebuild core, alloc, compiler-builtins and the entire application with
   # one ABI. Enabling SSE on the stock softfloat sysroot mixes float ABIs.
   # Requires rust-src and a toolchain supporting Cargo's build-std.
@@ -57,7 +72,7 @@ t=json.load(sys.stdin)
 if t.pop("rustc-abi",None)!="softfloat": sys.exit("Review upstream UEFI target ABI")
 t["features"]="-mmx,+sse,+sse2"
 json.dump(t,sys.stdout,indent=2)' > "$spec"
-  cargo build --locked -Zbuild-std=core,alloc -Zjson-target-spec --profile efi --target "$spec" --bin leviathan-efi --features l14
+  cargo build --locked -Zbuild-std=core,alloc -Zjson-target-spec --profile "$profile" --target "$spec" --bin leviathan-efi "${features[@]}"
 else
   cargo build --profile efi --target "$target" --bin leviathan-efi "${features[@]}"
 fi
@@ -69,7 +84,10 @@ trap 'rm -rf -- "$tmp"' EXIT
 
 stage="$tmp/files"
 mkdir -p "$stage/EFI/BOOT"
-cp "../$target/efi/leviathan-efi.efi" "$stage/EFI/BOOT/BOOTX64.EFI"
+cp "../$target/$profile/leviathan-efi.efi" "$stage/EFI/BOOT/BOOTX64.EFI"
+if [[ "$mode" == workstation-release ]]; then
+  python3 ../../scripts/workstation_inventory.py "$stage/EFI/BOOT/BOOTX64.EFI" "$keys/db.pem"
+fi
 printf '%s' "$tag_text" > "$stage/RNET.TAG"
 
 img="$tmp/$name.img"

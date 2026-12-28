@@ -8,6 +8,15 @@ export PATH="${RNET_VM_PREFIX:-/usr}/bin:$PATH"
 keys="${XDG_DATA_HOME:-$HOME/.local/share}/leviathan-efi/dev-signing"
 src=target/uefi/leviathan-l14-sse2.img
 out=target/uefi/private
+profile=efi
+case "${2:-l14-sse2}" in
+  l14-sse2) ;;
+  workstation-release)
+    profile=workstation-release
+    src=target/uefi/leviathan-workstation-release.img
+    out=target/uefi/private-workstation-release ;;
+  *) echo "Unknown profile" >&2; exit 2 ;;
+esac
 case "${1:-}" in
   init)
     mkdir -p "$(dirname "$keys")"
@@ -19,9 +28,9 @@ case "${1:-}" in
     openssl x509 -in "$keys/db.pem" -noout -fingerprint -sha256
     exit ;;
   sign) ;;
-  *) echo "Usage: $0 init | sign" >&2; exit 2 ;;
+  *) echo "Usage: $0 init | sign [l14-sse2|workstation-release]" >&2; exit 2 ;;
 esac
-[[ -f "$src" && -f "$keys/db.key" ]] || { echo "Build l14-sse2 and initialize keys first." >&2; exit 1; }
+[[ -f "$src" && -f "$keys/db.key" ]] || { echo "Build the selected profile and initialize keys first." >&2; exit 1; }
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.stage.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -33,9 +42,12 @@ cp "$src" "$tmp/signed.img"
   disk=signed.img@@1048576
   mcopy -i "$disk" ::/EFI/BOOT/BOOTX64.EFI unsigned.efi
   mcopy -i "$disk" ::/RNET.TAG RNET.TAG
-  cmp unsigned.efi ../../../x86_64-uefi-sse2/efi/leviathan-efi.efi
+  cmp unsigned.efi ../../../x86_64-uefi-sse2/"$profile"/leviathan-efi.efi
   sbsign --key "$keys/db.key" --cert db.pem --output EFI/BOOT/BOOTX64.EFI unsigned.efi
   sbverify --cert db.pem EFI/BOOT/BOOTX64.EFI
+  if [[ "$profile" == workstation-release ]]; then
+    python3 ../../../../scripts/workstation_inventory.py EFI/BOOT/BOOTX64.EFI db.pem
+  fi
   mcopy -o -i "$disk" EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
   mtype -i "$disk" ::/EFI/BOOT/BOOTX64.EFI | cmp - EFI/BOOT/BOOTX64.EFI
   zip -Xq leviathan-private-usb.zip EFI/BOOT/BOOTX64.EFI RNET.TAG
