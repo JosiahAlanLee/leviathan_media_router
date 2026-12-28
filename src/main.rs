@@ -31,6 +31,9 @@ compile_error!("leviathan-efi targets x86_64 UEFI.");
     not(feature = "hardware")
 ))]
 pub mod snp_qemu_boot {
+    #[cfg(feature = "l14")]
+    mod laptop;
+    const LAPTOP: bool = cfg!(feature = "l14");
     use core::ffi::c_void;
     use core::fmt::{self, Write};
     use core::net::{Ipv4Addr as CoreIpv4, SocketAddrV4};
@@ -119,7 +122,26 @@ pub mod snp_qemu_boot {
         pre: [usize; 6],
         pci_read: unsafe extern "win64" fn(*mut Self, u32, u32, usize, *mut u32) -> EfiStatus,
         pci_write: unsafe extern "win64" fn(*mut Self, u32, u32, usize, *const u32) -> EfiStatus,
-        rest: [usize; 6],
+        copy_mem: usize,
+        map: unsafe extern "win64" fn(
+            *mut Self,
+            u32,
+            *mut c_void,
+            *mut usize,
+            *mut u64,
+            *mut *mut c_void,
+        ) -> EfiStatus,
+        unmap: usize,
+        allocate_buffer: unsafe extern "win64" fn(
+            *mut Self,
+            u32,
+            u32,
+            usize,
+            *mut *mut c_void,
+            u64,
+        ) -> EfiStatus,
+        free_buffer: usize,
+        flush: usize,
         get_location: unsafe extern "win64" fn(
             *mut Self,
             *mut usize,
@@ -127,6 +149,7 @@ pub mod snp_qemu_boot {
             *mut usize,
             *mut usize,
         ) -> EfiStatus,
+        attributes: unsafe extern "win64" fn(*mut Self, u32, u64, *mut u64) -> EfiStatus,
     }
 
     #[repr(C)]
@@ -192,8 +215,10 @@ pub mod snp_qemu_boot {
                 len: 0,
             };
             let _ = write!(line, "{}\r\n", args);
-            let mut com1 = Com1Serial;
-            let _ = com1.write_str(core::str::from_utf8(&line.buf[..line.len]).unwrap_or(""));
+            if !LAPTOP {
+                let mut com1 = Com1Serial;
+                let _ = com1.write_str(core::str::from_utf8(&line.buf[..line.len]).unwrap_or(""));
+            }
             if !self.usb_file.is_null() {
                 let mut n = line.len;
                 // SAFETY: `usb_file` is an open EFI_FILE_PROTOCOL handle while BootServices is active.
@@ -235,7 +260,9 @@ pub mod snp_qemu_boot {
         image_handle: EfiHandle,
         system_table: *mut EfiSystemTable,
     ) -> EfiStatus {
-        Com1Serial::init();
+        if !LAPTOP {
+            Com1Serial::init();
+        }
         #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
         unsafe {
             leviathan_efi::fpu::init_bare_metal_fpu_ring0();
@@ -254,6 +281,23 @@ pub mod snp_qemu_boot {
             "[LEV-EFI] BEGIN Leviathan UEFI Media Router v0.2 (ReclaimingHeap + Dual-SNP + Intel HDA 48kHz + GOP Console)"
         ));
 
+        if LAPTOP && (usb_file.is_null() || !continuous_soak || uefi_vol_opt.is_none()) {
+            unsafe {
+                let out = (*system_table).con_out;
+                if !out.is_null() {
+                    let mut msg = [0u16; 100];
+                    for (v, b) in msg
+                        .iter_mut()
+                        .zip(b"Leviathan needs writable FAT32 with RNET.TAG beside EFI.\r\n")
+                    {
+                        *v = *b as u16;
+                    }
+                    ((*out).output_string)(out, msg.as_ptr());
+                    (bs.stall)(5_000_000);
+                }
+            }
+            return EFI_ERROR | 7;
+        }
         let mut heap_phys = 0u64;
         let mut hda_dma_phys = 0u64;
         let mut snp_tx_pages = 0u64;
@@ -283,6 +327,11 @@ pub mod snp_qemu_boot {
             QEMU_HEAP.init(heap_phys as usize, HEAP_PAGES * PAGE_SIZE);
         }
 
+        #[cfg(feature = "l14")]
+        let gop_fb = unsafe {
+            laptop::boot_display(system_table).or_else(|| discover_gop_framebuffer(bs_ptr))
+        };
+        #[cfg(not(feature = "l14"))]
         let gop_fb = unsafe { discover_gop_framebuffer(bs_ptr) };
         if let Some(fb) = gop_fb {
             sink.log(format_args!(
@@ -291,8 +340,17 @@ pub mod snp_qemu_boot {
             ));
         }
 
+        #[cfg(feature = "l14")]
+        if LAPTOP {
+            if let (Some(fb), Some(vol)) = (gop_fb, uefi_vol_opt.as_mut()) {
+                unsafe { laptop::run(system_table, &mut sink, fb, vol) }
+            } else {
+                sink.log(format_args!("L14 missing linear GOP or boot filesystem"));
+                return EFI_ERROR | 3;
+            }
+        }
         let require_nic = !continuous_soak;
-        let (hda_bar0, hda_pci_scan, virtio_handles, virtio_count) =
+        let (hda_bar0, hda_pci_scan, virtio_handles, virtio_count, _) =
             match unsafe { discover_qemu_pci_devices(bs, &mut sink, require_nic) } {
                 Some(t) => t,
                 None => {
@@ -906,7 +964,7 @@ pub mod snp_qemu_boot {
         bs: &rnet_efi::uefi_ffi::EfiBootServices,
         sink: &mut Sink,
         require_nic: bool,
-    ) -> Option<(u64, HdaPciScanReport, [EfiHandle; 2], usize)> {
+    ) -> Option<(u64, HdaPciScanReport, [EfiHandle; 2], usize, *mut EfiPciIo)> {
         let locate_buf_fn: unsafe extern "win64" fn(
             u32,
             *const EfiGuid,
@@ -965,13 +1023,28 @@ pub mod snp_qemu_boot {
             let device_id = (id_dw >> 16) as u16;
             let base_cls = (class_dw >> 24) as u8;
             let sub_cls = ((class_dw >> 16) & 0xff) as u8;
-            if matches!(id_dw, 0x1000_1af4 | 0x1041_1af4) && nic_n < preferred_nics.len() {
+            if !LAPTOP && matches!(id_dw, 0x1000_1af4 | 0x1041_1af4) && nic_n < preferred_nics.len()
+            {
                 let _ = unsafe { connect_fn(h, null_mut(), null_mut(), 0) };
                 preferred_nics[nic_n] = h;
                 nic_n += 1;
-            } else if base_cls == PCI_CLASS_NETWORK && fallback_n < fallback_pci_nics.len() {
+            } else if !LAPTOP
+                && base_cls == PCI_CLASS_NETWORK
+                && fallback_n < fallback_pci_nics.len()
+            {
                 fallback_pci_nics[fallback_n] = h;
                 fallback_n += 1;
+            }
+            if LAPTOP && base_cls == 4 {
+                sink.log(format_args!(
+                    "Multimedia {vendor_id:04x}:{device_id:04x} class={:06x}",
+                    class_dw >> 8
+                ));
+                // Intel PCH audio normally lives at 00:1f.3. OVMF uses ICH6.
+                // Avoid treating unrelated multimedia devices as HDA.
+                if vendor_id != 0x8086 || !matches!(device_id, 0x51c8 | 0x51ca | 0x2668) {
+                    continue;
+                }
             }
             if let Some(role) = classify_hda_pci_role(vendor_id, device_id, base_cls, sub_cls) {
                 let prio = role.priority();
@@ -1018,10 +1091,12 @@ pub mod snp_qemu_boot {
         let hda_bar0 = match best_hda {
             Some((prio, pci, bdf, id_dw, sub_cls, bar)) => {
                 hda_scan.mark_selected(bdf, bar);
-                let mut cmd_sts = 0u32;
-                let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x04, 1, &mut cmd_sts) };
-                cmd_sts |= (1 << 1) | (1 << 2) | (1 << 10);
-                let _ = unsafe { ((*pci).pci_write)(pci, 2, 0x04, 1, &cmd_sts) };
+                if !LAPTOP {
+                    let mut cmd_sts = 0u32;
+                    let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x04, 1, &mut cmd_sts) };
+                    cmd_sts |= (1 << 1) | (1 << 2) | (1 << 10);
+                    let _ = unsafe { ((*pci).pci_write)(pci, 2, 0x04, 1, &cmd_sts) };
+                }
                 sink.log(format_args!(
                     "[LEV-EFI] PCI 04{:02x} HDA bdf={} id={:#010x} bar0={:#x} prio={}",
                     sub_cls,
@@ -1030,7 +1105,7 @@ pub mod snp_qemu_boot {
                     bar,
                     prio
                 ));
-                Some(bar)
+                Some((bar, pci))
             }
             None => None,
         };
@@ -1047,7 +1122,9 @@ pub mod snp_qemu_boot {
             let _ = free_pool_fn(list.cast());
         }
         match hda_bar0 {
-            Some(b) if nic_n >= 1 || !require_nic => Some((b, hda_scan, preferred_nics, nic_n)),
+            Some((b, pci)) if nic_n >= 1 || !require_nic => {
+                Some((b, hda_scan, preferred_nics, nic_n, pci))
+            }
             _ => None,
         }
     }
@@ -1236,7 +1313,7 @@ pub mod snp_qemu_boot {
             return (null_mut(), true, uefi_vol);
         }
 
-        let log_name = [
+        let mut log_name = [
             b'L' as u16,
             b'E' as u16,
             b'V' as u16,
@@ -1251,6 +1328,31 @@ pub mod snp_qemu_boot {
             0,
         ];
         let mut out_file: *mut EfiFileProtocol = null_mut();
+        // Keep each attempt distinct, including a retry with SILENT.TXT.
+        if LAPTOP {
+            for index in 1..=9999 {
+                let mut v = index;
+                for digit in log_name[3..7].iter_mut().rev() {
+                    *digit = u16::from(b'0') + v % 10;
+                    v /= 10;
+                }
+                let status =
+                    unsafe { ((*root).open)(root, &mut out_file, log_name.as_ptr(), 1, 0) };
+                if status == EFI_ERROR | 14 {
+                    break;
+                }
+                if status != EFI_SUCCESS || out_file.is_null() || index == 9999 {
+                    unsafe {
+                        ((*root).close)(root);
+                    }
+                    return (null_mut(), false, None);
+                }
+                unsafe {
+                    ((*out_file).close)(out_file);
+                }
+                out_file = null_mut();
+            }
+        }
         let create_rw = 0x8000_0000_0000_0003u64;
         if unsafe { ((*root).open)(root, &mut out_file, log_name.as_ptr(), create_rw, 0) }
             != EFI_SUCCESS

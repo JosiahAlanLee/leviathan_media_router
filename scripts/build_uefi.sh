@@ -28,13 +28,18 @@ case "$mode" in
     tag_text="LEVIATHAN-LIVE-1"
     features=()
     ;;
+  l14)
+    name="leviathan-l14"
+    tag_text="LEVIATHAN-LIVE-1"
+    features=(--features l14)
+    ;;
   hardware)
     name="leviathan-router-hw"
     tag_text="LEVIATHAN-LIVE-1"
     features=(--no-default-features --features hardware)
     ;;
   *)
-    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|hardware]" >&2
+    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|l14|hardware]" >&2
     exit 2
     ;;
 esac

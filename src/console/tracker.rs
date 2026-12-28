@@ -46,6 +46,18 @@ pub struct Editor {
 }
 
 impl Editor {
+    #[cfg(feature = "l14")]
+    pub fn start_workstation(&mut self, d: &mut Dsp, vol: &mut dyn FatVolume) {
+        self.open = true;
+        self.msg = match d.load_tracker(vol) {
+            Ok(()) => {
+                self.pat = d.order()[0] as usize;
+                "Score restored from USB. F6 plays song."
+            }
+            Err(_) => "No valid USB score. Demo ready.",
+        };
+        d.set_playing(false);
+    }
     pub fn cancel_confirmation(&mut self) {
         self.confirm = None;
     }

@@ -133,6 +133,14 @@ mcopy -i "$HOME/.local/share/leviathan-efi/workstation.img@@1048576" ::TAKE00.WA
 ```
 
 
+### ThinkPad L14 Gen 3 Intel USB trial
+
+Run `bash scripts/build_uefi.sh l14` and extract `target/uefi/leviathan-l14-usb.zip` to the root of a dedicated writable FAT32 boot volume. Keep `RNET.TAG` beside `EFI`. Optionally copy a tracker project to `SCOREA.LVT`. Boot from F12 with the lid open. This build is unsigned.
+
+The offline app keeps UEFI services active, uses the firmware console for keyboard and a single display, and skips network startup. Audio is experimental on Intel 51c8/51ca. The KVM test uses 2668. Check the numbered LEV logs on USB for controller, codec and stream progress. Create `SILENT.TXT` in the root to skip probing. Silent editing uses approximate timing. Mouse and external display management are outside this build.
+
+The newest valid project opens stopped. F6 plays, semicolon and apostrophe change monitor level, F2 saves. To shut down from the tracker, wait for any take to finish, then use F3 and press F10 twice in the shell.
+
 ### Laptop and stage profiles
 
 Use `NET` in the shell to see the configured addresses. With no adapter, the display reports zero ports and you can still prepare a profile. With one adapter, both peers use `ctrl0`. A second adapter adds `synth1`. This example assumes a private, isolated two-port rig.

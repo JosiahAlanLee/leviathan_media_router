@@ -522,6 +522,20 @@ impl WorkstationConsole {
         self.ui_dirty = true;
     }
 
+    #[cfg(feature = "l14")]
+    pub fn laptop_status(&mut self, audio: bool, gain: u8) {
+        let mut line = StackStr::<120>::new();
+        if audio {
+            let _=write!(line,"L14   USB    HDA 48k    Monitor {:3}%   ; lower   ' raise    F3 then F10 twice powers off",gain);
+        } else {
+            let _ = write!(
+                line,
+                "L14   USB    SILENT EDIT   See LEV log    F3 then F10 twice powers off"
+            );
+        }
+        self.put_str(24, 1, 115, line.as_str(), COL_FG_WARN, COL_BG_DARK);
+    }
+
     /// Reloads the right-pane directory browser from `vol` at `self.cwd`.
     pub fn reload_browser(&mut self, vol: &mut dyn FatVolume) {
         let mut path_copy = [0u8; MAX_PATH_BYTES];
