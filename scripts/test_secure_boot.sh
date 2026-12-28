@@ -43,11 +43,17 @@ if data.count(marker) != 1:
     raise SystemExit('Expected one tracker readiness marker')
 Path('modified.efi').write_bytes(data.replace(marker, b'USB TRACKER READX'))
 PY
-for mode in signed unsigned modified; do
+modes=(signed unsigned modified)
+if [[ "$profile" == workstation-release ]]; then modes+=(unsupported cutout nocodec stall); fi
+for mode in "${modes[@]}"; do
+    controller=intel-hda
+    if [[ $mode == unsupported ]]; then controller=ich9-intel-hda; fi
+    codec=(-device hda-output,audiodev=hda0)
+    if [[ $mode == nocodec ]]; then codec=(); fi
     cp ../signed.img "$mode.img"
     cp enrolled.fd "$mode.fd"
     disk="$mode.img@@1048576"
-    if [[ $mode != signed ]]; then
+    if [[ $mode == unsigned || $mode == modified ]]; then
         file=modified.efi
         if [[ $mode == unsigned ]]; then file=../unsigned.efi; fi
         if sbverify --cert ../db.pem "$file" > "$mode.verify" 2>&1; then
@@ -60,7 +66,25 @@ for mode in signed unsigned modified; do
       sleep 8
       echo "screendump $mode.ppm"
       sleep .5
-      if [[ $mode == signed ]]; then
+      if [[ $mode == unsupported || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
+          if [[ $mode == cutout || $mode == stall ]]; then
+              echo "sendkey apostrophe"; sleep .5
+              echo "sendkey f5"; sleep 1
+              if [[ $mode == stall ]]; then
+                  # Suspend only this test's QEMU process so WALCLK advances
+                  # while the guest misses several full rings.
+                  pid=$(cat "$mode.pid")
+                  kill -STOP "$pid"
+                  sleep .16
+                  kill -CONT "$pid"
+              else
+                  echo "sendkey backslash"
+              fi
+              sleep .6
+          fi
+          echo "sendkey f3"; sleep .6
+          echo "sendkey f10"; sleep .5
+      elif [[ $mode == signed ]]; then
           if [[ "$profile" == workstation-release ]]; then
               # Cancel shutdown, edit, save, reload and loop before recording a take.
               for key in f3 esc z f2 f4 f4 f5; do echo "sendkey $key"; sleep .45; done
@@ -77,7 +101,7 @@ for mode in signed unsigned modified; do
       else
           echo quit
       fi
-    } | timeout 45 qemu-system-x86_64 -L "$p/share/qemu" \
+    } | timeout -k 3 45 qemu-system-x86_64 -pidfile "$mode.pid" -L "$p/share/qemu" \
       -machine q35,accel=kvm,smm=on -global driver=cfi.pflash01,property=secure,value=on \
       -cpu host -m 256 -nodefaults -no-reboot -display none -monitor stdio \
       -serial "file:$mode.serial" -nic none \
@@ -85,15 +109,43 @@ for mode in signed unsigned modified; do
       -drive "if=pflash,format=raw,file=$mode.fd" \
       -device qemu-xhci,id=xhci -drive "file=$mode.img,format=raw,if=none,id=stick" \
       -device usb-storage,bus=xhci.0,drive=stick,bootindex=1 -device bochs-display,romfile= \
-      -device usb-kbd,bus=xhci.0 -audiodev none,id=hda0 -device intel-hda \
-      -device hda-output,audiodev=hda0 > "$mode.monitor"
+      -device usb-kbd,bus=xhci.0 -audiodev none,id=hda0 -device "$controller" \
+      "${codec[@]}" > "$mode.monitor"
     mdir -i "$disk" ::/ > "$mode.dir"
-    if [[ $mode == signed ]]; then
-        mtype -i "$disk" ::/LEV0001.TXT > signed.log
+    if [[ $mode == signed || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
+        mtype -i "$disk" ::/LEV0001.TXT > "$mode.log"
+        grep 'HDA owned BAR0 verified' "$mode.log"
+        grep 'HDA teardown idle=true master_off=true flushed=true released=true restored=true closed=true' "$mode.log"
+        test "$(grep -c 'HDA teardown' "$mode.log")" = 1
+        grep 'USB power off' "$mode.log"
+    fi
+    if [[ $mode == unsupported ]]; then
+        mtype -i "$disk" ::/LEV0001.TXT > unsupported.log
+        grep 'Multimedia 8086:293e' unsupported.log
+        grep 'USB TRACKER READY audio=false' unsupported.log
+        grep 'USB power off' unsupported.log
+        if grep -Eq 'HDA owned|HDA teardown|HDA starting codec probe|HDA stop' unsupported.log; then
+            echo "Unexpected hardware access" >&2
+            exit 1
+        fi
+    elif [[ $mode == cutout ]]; then
+        grep 'Manual monitor cutout' cutout.log
+        grep -E 'monitor_peak=[1-9]' cutout.log
+    elif [[ $mode == stall ]]; then
+        grep 'HDA cutout overload=true' stall.log
+        grep -E 'monitor_peak=[1-9]' stall.log
+        # A stall inside poll_and_fill can trip the ring deadline before
+        # the next xrun sample. Require one of the two overload signals.
+        if ! grep 'HDA xrun at_us=' stall.log; then
+            awk -F 'batch_us=' '/HDA cutout overload=true/ && $2+0 >= 31*1333 { ok=1 } END { exit !ok }' stall.log
+        fi
+    elif [[ $mode == nocodec ]]; then
+        grep 'HDA init failed NoCodecPresent' nocodec.log
+        grep 'USB TRACKER READY audio=false' nocodec.log
+    elif [[ $mode == signed ]]; then
         grep -aiE 'starting Boot[[:xdigit:]]+ .*USB' signed.serial
         grep 'USB TRACKER READY audio=true' signed.log
         grep -E 'music_blocks=[1-9]' signed.log
-        grep 'USB power off' signed.log
         if [[ "$profile" == workstation-release ]]; then
             grep 'PROFILE workstation-release tracker-only' signed.log
             grep 'monitor_peak=0' signed.log

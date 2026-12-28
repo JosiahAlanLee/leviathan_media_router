@@ -193,7 +193,9 @@ fn with_disk(
     action(&mut io);
     if io.paused {
         if let Some(card) = io.card {
-            card.resume_after_usb();
+            if !io.failed {
+                card.resume_after_usb();
+            }
             let elapsed = card.poll_clock_us().saturating_sub(start);
             turn.usb += elapsed;
             diag.max_usb = diag.max_usb.max(elapsed);
@@ -205,72 +207,63 @@ fn with_disk(
     io.blocked
 }
 
-unsafe fn map_audio(pci: *mut EfiPciIo, sink: &mut Sink) -> Option<HdaDmaLayout> {
-    // EFI_PCI_IO_PROTOCOL, common buffer. Retain this allocation and mapping
-    // for the life of the guest, including a failed codec probe. The laptop
-    // session ends with ResetSystem, never returns a live DMA buffer to EFI.
-    let mut cpu = null_mut();
-    let mut device = 0;
-    let mut token = null_mut();
-    let mut bytes = HDA_DMA_PAGES * PAGE_SIZE;
-    let status = unsafe { ((*pci).allocate_buffer)(pci, 0, 4, HDA_DMA_PAGES, &mut cpu, 0) };
-    if status != EFI_SUCCESS || cpu.is_null() {
-        sink.log(format_args!("DMA AllocateBuffer failed {status:#x}"));
-        return None;
+mod dma;
+#[cfg(target_os = "uefi")]
+pub(super) use dma::panic_stop;
+
+// Keep the controller and its EFI resources together until terminal teardown.
+struct Audio<'a> {
+    card: HdaController,
+    lease: dma::Lease<'a>,
+}
+impl core::ops::Deref for Audio<'_> {
+    type Target = HdaController;
+    fn deref(&self) -> &HdaController {
+        &self.card
     }
-    let status = unsafe { ((*pci).map)(pci, 2, cpu, &mut bytes, &mut device, &mut token) };
-    if status != EFI_SUCCESS || bytes != HDA_DMA_PAGES * PAGE_SIZE {
-        sink.log(format_args!(
-            "DMA common mapping failed {status:#x} length={bytes}"
-        ));
-        return None;
+}
+impl core::ops::DerefMut for Audio<'_> {
+    fn deref_mut(&mut self) -> &mut HdaController {
+        &mut self.card
     }
-    let layout = HdaDmaLayout::with_dma_base(cpu as u64, device)?;
-    let status = unsafe { ((*pci).attributes)(pci, 2, 0x0200 | 0x0400, null_mut()) };
-    sink.log(format_args!(
-        "HDA common buffer {bytes} bytes, translated={} PCI enable={status:#x}",
-        cpu as u64 != device
-    ));
-    (status == EFI_SUCCESS).then_some(layout)
 }
 
-unsafe fn audio(bs: &EfiBootServices, sink: &mut Sink) -> Option<HdaController> {
+unsafe fn audio<'a>(
+    bs: &'a EfiBootServices,
+    image: EfiHandle,
+    sink: &mut Sink,
+) -> Option<Audio<'a>> {
     sink.log(format_args!("USB PCI audio scan"));
-    let (bar, scan, _, _, pci) = unsafe { discover_qemu_pci_devices(bs, sink, false) }?;
-    // Intel Bay Trail HDA, as in Linux hda_intel.c (SCH snoop type).
-    // The cyclic ring lives in CPU-written memory. Request coherent reads
-    // before starting any DMA, preserving all other device control bits.
-    if scan
+    let (bar, scan, _, _, handle) = unsafe { discover_qemu_pci_devices(bs, sink, false) }?;
+    let expected = scan
         .candidates
         .iter()
-        .any(|c| c.selected && c.vendor_id == 0x8086 && c.device_id == 0x0f04)
-    {
-        let read = || {
-            let mut word = 0u32;
-            // EFI PCI width 1 = Uint16, count one.
-            let status = unsafe { ((*pci).pci_read)(pci, 1, 0x78, 1, &mut word) };
-            (status == EFI_SUCCESS && word != 0xffff).then_some(word)
-        };
-        let Some(old) = read() else {
-            sink.log(format_args!("HDA PCI DEVCTL unavailable"));
-            return None;
-        };
-        let coherent = old & !0x0800;
-        if old != coherent
-            && unsafe { ((*pci).pci_write)(pci, 1, 0x78, 1, &coherent) } != EFI_SUCCESS
-        {
-            sink.log(format_args!("HDA snoop enable failed"));
-            return None;
-        }
-        let new = read();
-        sink.log(format_args!(
-            "HDA PCI DEVCTL before={old:#06x} after={new:x?}"
-        ));
-        if new != Some(coherent) {
-            return None;
+        .find(|c| c.selected && c.bar0_phys == bar)?
+        .device_id;
+    let Some(mut lease) = (unsafe { dma::Lease::claim(bs, image, handle) }) else {
+        sink.log(format_args!("HDA PCI claim unavailable, staying silent"));
+        return None;
+    };
+    let card = lease
+        .configure(bar, expected, sink)
+        .and_then(|layout| unsafe { prepare_audio(bs, sink, bar, scan, layout) });
+    match card {
+        Some(card) => Some(Audio { card, lease }),
+        None => {
+            lease.finish(sink);
+            sink.log(format_args!("HDA setup declined, staying silent"));
+            None
         }
     }
-    let dma = unsafe { map_audio(pci, sink) }?;
+}
+
+unsafe fn prepare_audio(
+    bs: &EfiBootServices,
+    sink: &mut Sink,
+    bar: u64,
+    scan: HdaPciScanReport,
+    dma: HdaDmaLayout,
+) -> Option<HdaController> {
     sink.log(format_args!("HDA starting codec probe"));
     let mut hda = match unsafe {
         HdaController::prepare(bar as usize, dma, |us| {
@@ -372,24 +365,33 @@ fn jack_check_is_bounded_balanced_and_fades() {
     assert!(samples.iter().map(|s| i64::from(*s)).sum::<i64>().abs() < 5000);
 }
 
-fn stop_audio(card: &mut HdaController, sink: &mut Sink, peak: u16, bs: &EfiBootServices) {
+fn stop_audio(audio: Audio<'_>, sink: &mut Sink, peak: u16, bs: &EfiBootServices) {
+    let Audio { mut card, lease } = audio;
     let (lpib, status) = card.stop_output();
     let t = card.topology();
-    if leviathan_efi::hda::hp15_headphones(t.active_vendor_device_id, t.active_subsystem_id) {
-        let verified = card
-            .hp15_output(false, |us| unsafe {
-                let _ = (bs.stall)(us as usize);
-            })
-            .is_ok();
+    let mute =
+        if leviathan_efi::hda::hp15_headphones(t.active_vendor_device_id, t.active_subsystem_id) {
+            let verified = card
+                .hp15_output(false, |us| unsafe {
+                    let _ = (bs.stall)(us as usize);
+                })
+                .is_ok();
+            Some(verified)
+        } else {
+            None
+        };
+    let xruns = card.xruns();
+    lease.finish(sink);
+    if let Some(verified) = mute {
         sink.log(format_args!("HP21 stop mute_verified={verified}"));
     }
     sink.log(format_args!(
-        "HDA stop lpib={lpib} status={status:#04x} monitor_peak={peak} xruns={}",
-        card.xruns()
+        "HDA stop lpib={lpib} status={status:#04x} monitor_peak={peak} xruns={xruns}"
     ));
 }
 
 pub(super) unsafe fn run(
+    image: EfiHandle,
     system: *mut EfiSystemTable,
     sink: &mut Sink,
     fb: GopFbInfo,
@@ -411,7 +413,7 @@ pub(super) unsafe fn run(
         sink.log(format_args!("Skipping audio probe"));
         None
     } else {
-        unsafe { audio(bs, sink) }
+        unsafe { audio(bs, image, sink) }
     };
     let mut dsp = BareMetalDspEngine::new_boot_demo();
     let mut tracker = Editor::default();
@@ -579,15 +581,14 @@ pub(super) unsafe fn run(
             check_start = None;
         }
         if overload || no_progress >= 4000 {
-            if let Some(card) = &mut hda {
+            if let Some(card) = hda.take() {
                 saved_xruns = card.xruns();
                 stop_audio(card, sink, monitor_peak, bs);
             }
             muted = true;
             sink.log(format_args!(
-                "HDA cutout overload={overload} live_blocks={live_blocks} peak={live_peak}"
+                "HDA cutout overload={overload} live_blocks={live_blocks} peak={live_peak} batch_us={}", turn.audio
             ));
-            hda = None;
             no_progress = 0;
         }
         for &us in &durations[..n] {
@@ -601,11 +602,16 @@ pub(super) unsafe fn run(
         let busy =
             hda.is_some() && (dsp.playing() || check_start.is_some() || ringing != 0 || jack_open);
         if !busy && tracker.take_pending() {
-            with_disk(hda.as_mut(), vol, false, &mut diag, &mut turn, |disk| {
-                tracker.finish_take(disk)
-            });
+            with_disk(
+                hda.as_deref_mut(),
+                vol,
+                false,
+                &mut diag,
+                &mut turn,
+                |disk| tracker.finish_take(disk),
+            );
         }
-        let xruns = hda.as_ref().map_or(saved_xruns, HdaController::xruns);
+        let xruns = hda.as_deref().map_or(saved_xruns, HdaController::xruns);
         let timing = dsp.audio_timing(xruns);
         #[cfg(not(feature = "workstation-release"))]
         let word = dsp.local_word();
@@ -636,9 +642,9 @@ pub(super) unsafe fn run(
                 }
             }
             if key == ConsoleKey::Char(92) && hda.is_some() {
-                if let Some(mut card) = hda.take() {
+                if let Some(card) = hda.take() {
                     saved_xruns = card.xruns();
-                    stop_audio(&mut card, sink, monitor_peak, bs);
+                    stop_audio(card, sink, monitor_peak, bs);
                 }
                 gain = 0;
                 muted = true;
@@ -691,9 +697,9 @@ pub(super) unsafe fn run(
                                     })
                                     .is_err()
                                 {
-                                    stop_audio(card, sink, monitor_peak, bs);
+                                    saved_xruns = card.xruns();
+                                    stop_audio(hda.take().unwrap(), sink, monitor_peak, bs);
                                     sink.log(format_args!("HP21 mux switch failed"));
-                                    hda = None;
                                     muted = true;
                                     break 'check;
                                 }
@@ -722,8 +728,13 @@ pub(super) unsafe fn run(
                         tracker.cancel_confirmation();
                     }
                     _ => {
-                        let blocked =
-                            with_disk(hda.as_mut(), vol, busy, &mut diag, &mut turn, |disk| {
+                        let blocked = with_disk(
+                            hda.as_deref_mut(),
+                            vol,
+                            busy,
+                            &mut diag,
+                            &mut turn,
+                            |disk| {
                                 #[cfg(feature = "workstation-release")]
                                 tracker.input(key, &mut dsp, disk, &mut console);
                                 #[cfg(not(feature = "workstation-release"))]
@@ -739,12 +750,22 @@ pub(super) unsafe fn run(
                                         now,
                                     );
                                 }
-                            });
+                            },
+                        );
                         if !RELEASE && blocked {
                             console.push_log_line("USB busy: stop playback, wait for silence and retry. F5 refreshes files.");
                         }
                     }
                 }
+            }
+        }
+        if diag.failures != 0 {
+            if let Some(card) = hda.take() {
+                saved_xruns = card.xruns();
+                stop_audio(card, sink, monitor_peak, bs);
+                gain = 0;
+                muted = true;
+                sink.log(format_args!("HDA pause timeout, audio cut"));
             }
         }
         if gain == 0 || hda.is_none() {
@@ -762,8 +783,7 @@ pub(super) unsafe fn run(
                     .is_err()
                 {
                     saved_xruns = card.xruns();
-                    stop_audio(card, sink, monitor_peak, bs);
-                    hda = None;
+                    stop_audio(hda.take().unwrap(), sink, monitor_peak, bs);
                     muted = true;
                     gain = 0;
                     sink.log(format_args!("HP21 gate failure requested_open={want_open}"));
@@ -833,7 +853,8 @@ pub(super) unsafe fn run(
             }
         }
     }
-    if let Some(card) = &mut hda {
+    if let Some(card) = hda.take() {
+        saved_xruns = card.xruns();
         stop_audio(card, sink, monitor_peak, bs);
     }
     diag.log(sink);
@@ -854,7 +875,7 @@ pub(super) unsafe fn run(
     sink.log(format_args!(
         "USB power off frames={} xruns={} misses={:?}",
         dsp.rendered_frames(),
-        hda.as_ref().map_or(saved_xruns, HdaController::xruns),
+        hda.as_deref().map_or(saved_xruns, HdaController::xruns),
         dsp.audio_timing(0).deadline_misses
     ));
     unsafe {

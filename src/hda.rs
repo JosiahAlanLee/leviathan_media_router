@@ -1062,6 +1062,106 @@ const SD_FMT: usize = 0x12;
 const SD_BDPL: usize = 0x18;
 const SD_BDPU: usize = 0x1c;
 
+/// Stop every HDA stream and both verb rings, disable position reports and
+/// leave the link in reset. Works even if prepare() returned no controller.
+///
+/// # Safety
+/// Caller owns a live, decoded HDA BAR0 of at least 16 KiB, with no concurrent
+/// register access. This is terminal for any controller referencing this BAR.
+#[cfg(feature = "l14")]
+pub unsafe fn quiesce_hda(bar: usize, mut delay: impl FnMut(u64)) -> bool {
+    // SAFETY: all offsets are within the caller's BAR, including every SD.
+    unsafe {
+        let r8 = |off: usize| read_volatile((bar + off) as *const u8);
+        let r32 = |off: usize| read_volatile((bar + off) as *const u32);
+        let w8 = |off: usize| write_volatile((bar + off) as *mut u8, 0);
+        let w32 = |off: usize| write_volatile((bar + off) as *mut u32, 0);
+        let caps = read_volatile((bar + REG_GCAP) as *const u16);
+        let count = usize::from((caps >> 12) + ((caps >> 8) & 15) + ((caps >> 3) & 31));
+        if caps == u16::MAX || count == 0 || count > 30 {
+            return false;
+        }
+        w32(REG_INTCTL);
+        for n in 0..count {
+            w8(0x80 + n * 0x20 + SD_CTL_BYTE0);
+        }
+        w8(REG_CORBCTL);
+        w8(REG_RIRBCTL);
+        w32(REG_DPLBASE);
+        let idle = || {
+            (0..count).all(|n| r8(0x80 + n * 0x20 + SD_CTL_BYTE0) & 2 == 0)
+                && r8(REG_CORBCTL) & 2 == 0
+                && r8(REG_RIRBCTL) & 2 == 0
+                && r32(REG_DPLBASE) & 1 == 0
+        };
+        for _ in 0..200 {
+            if idle() {
+                break;
+            }
+            delay(5);
+        }
+        // Reset is also the fallback for a stream that missed its stop deadline.
+        w32(REG_GCTL);
+        for _ in 0..1000 {
+            if r32(REG_GCTL) & 1 == 0 && idle() {
+                delay(200);
+                return r32(REG_GCTL) & 1 == 0 && idle();
+            }
+            delay(5);
+        }
+        false
+    }
+}
+
+#[cfg(all(test, feature = "l14"))]
+#[test]
+fn shutdown_covers_all_streams_and_rejects_stuck_reset() {
+    let mut regs = [0u32; 4096];
+    let bar = regs.as_mut_ptr() as usize;
+    regs[0] = 0x1108;
+    for off in [
+        0x80,
+        0xa0,
+        0xc0,
+        REG_CORBCTL,
+        REG_RIRBCTL,
+        REG_DPLBASE,
+        REG_GCTL,
+    ] {
+        regs[off / 4] = 3;
+    }
+    assert!(unsafe { quiesce_hda(bar, |_| {}) });
+    for off in [
+        0x80,
+        0xa0,
+        0xc0,
+        REG_CORBCTL,
+        REG_RIRBCTL,
+        REG_DPLBASE,
+        REG_GCTL,
+    ] {
+        assert_eq!(regs[off / 4], 0);
+    }
+    for (offset, value) in [
+        (REG_GCTL, 1u32),
+        (REG_CORBCTL, 2),
+        (REG_RIRBCTL, 2),
+        (REG_DPLBASE, 1),
+        (0x80, 2),
+    ] {
+        let mut waited = 0;
+        assert!(!unsafe {
+            quiesce_hda(bar, |us| {
+                waited += us;
+                write_volatile((bar + offset) as *mut u32, value)
+            })
+        });
+        assert!(waited <= 6200);
+    }
+    unsafe { write_volatile(bar as *mut u32, 0xffff) };
+    assert!(!unsafe { quiesce_hda(bar, |_| {}) });
+}
+
 /// 16-byte Intel HDA Buffer Descriptor List (`BDL`) entry (Rev 1.0a §3.6.3).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1821,12 +1921,15 @@ impl HdaController {
         let ctl = self.out_sd_base + SD_CTL_BYTE0;
         let start = self.poll_clock_us();
         // SAFETY: same mapped stream descriptor as stop_output.
-        while unsafe { self.r8(ctl) } & 2 != 0 {
+        for _ in 0..10_000 {
+            if unsafe { self.r8(ctl) } & 2 == 0 {
+                return true;
+            }
             if self.poll_clock_us().saturating_sub(start) >= 1000 {
                 return false;
             }
         }
-        true
+        false
     }
 
     #[cfg(feature = "l14")]
