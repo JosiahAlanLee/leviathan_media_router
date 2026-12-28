@@ -30,3 +30,5 @@ Archive SHA256SUMS, SHA256SUMS.p7s and the nine files named in SHA256SUMS togeth
 The six local packages declare BSD-3-Clause or MIT OR Apache-2.0. The inventory includes the Rust runtime crates and the compiler-builtins license expression. Keep `workstation.notices.txt` alongside distributed test artifacts. It collects the project and dependency notices, including the separate Devin Acker uPD933 attribution, Rust licenses and LLVM exception. The USB ZIP itself contains the boot file and volume marker only.
 
 Before public release, review the final source revisions and Rust toolchain against current advisories, confirm all third-party notices and distribution terms, and archive the decisions. Package declarations and collected texts alone cannot establish clearance. Organization identity, eligibility, independent assessment and production signing remain separate.
+
+For an isolated clean build with external inventory approval, see the [release custody and incident runbook](release-custody.md).

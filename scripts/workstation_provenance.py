@@ -87,7 +87,8 @@ def checksums(folder):
 def verify_cms(body, sig, cert):
     subprocess.run(["openssl", "cms", "-verify", "-binary", "-inform", "DER",
                     "-in", sig, "-content", body, "-nointern", "-certfile", cert,
-                    "-CAfile", cert, "-purpose", "any", "-out", os.devnull], check=True)
+                    "-CAfile", cert, "-no-CApath", "-no-CAstore", "-partial_chain",
+                    "-purpose", "any", "-out", os.devnull], check=True)
 
 
 def verify_bundle(folder, cert):

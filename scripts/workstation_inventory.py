@@ -21,7 +21,7 @@ def binding(folder):
     return "Build inputs SHA256 " + digest(folder / INPUTS)
 
 
-def inventory():
+def inventory(folder=OUT):
     graph = json.loads(output("cargo", "metadata", "--format-version=1", "--locked",
                               "--no-default-features", "--features=workstation-release"))
     rust = output("rustc", "-V")
@@ -68,7 +68,7 @@ def inventory():
                 name="Leviathan EFI workstation-release",
                 documentNamespace=f"https://github.com/JosiahAlanLee/leviathan_media_router/spdx/{uuid.uuid4()}",
                 creationInfo=dict(created=now, creators=["Tool: leviathan-workstation-inventory-1"]),
-                comment="Private development inventory. OEM and verified vendor identity unassigned. " + binding(OUT),
+                comment="Private development inventory. OEM and verified vendor identity unassigned. " + binding(folder),
                 packages=packages, relationships=edges)
 
 

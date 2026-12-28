@@ -19,6 +19,10 @@ case "${2:-l14-sse2}" in
 esac
 case "${1:-}" in
   init)
+    [[ "$keys" == /* && "$(realpath -m "$keys")" != "$PWD/"* ]] || {
+      echo "Keep the development identity outside the checkout" >&2
+      exit 1
+    }
     mkdir -p "$(dirname "$keys")"
     mkdir -m 700 "$keys" || { echo "Refusing to replace existing identity" >&2; exit 1; }
     openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 1095 \
@@ -31,6 +35,7 @@ case "${1:-}" in
   *) echo "Usage: $0 init | sign [l14-sse2|workstation-release]" >&2; exit 2 ;;
 esac
 [[ -f "$src" && -f "$keys/db.key" ]] || { echo "Build the selected profile and initialize keys first." >&2; exit 1; }
+python3 scripts/release_custody.py check-dev "$keys"
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.stage.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT

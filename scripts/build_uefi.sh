@@ -34,7 +34,7 @@ case "$mode" in
     tag_text="LEVIATHAN-LIVE-1"
     features=(--features l14)
     ;;
-  workstation-release)
+  workstation-release|workstation-review)
     name=leviathan-workstation-release
     tag_text="LEVIATHAN-LIVE-1"
     profile=workstation-release
@@ -51,12 +51,12 @@ case "$mode" in
     features=(--no-default-features --features hardware)
     ;;
   *)
-    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|l14|l14-sse2|workstation-release|hardware]" >&2
+    echo "Usage: $0 [snp-qemu|soak-qemu|live-qemu|l14|l14-sse2|workstation-release|workstation-review|hardware]" >&2
     exit 2
     ;;
 esac
 
-if [[ "$mode" == l14-sse2 || "$mode" == workstation-release ]]; then
+if [[ "$mode" == l14-sse2 || "$profile" == workstation-release ]]; then
   # Rebuild core, alloc, compiler-builtins and the entire application with
   # one ABI. Enabling SSE on the stock softfloat sysroot mixes float ABIs.
   # Requires rust-src and a toolchain supporting Cargo's build-std.
@@ -70,7 +70,16 @@ if t.pop("rustc-abi",None)!="softfloat": sys.exit("Review upstream UEFI target A
 t["features"]="-mmx,+sse,+sse2"
 json.dump(t,sys.stdout,indent=2)' > "$spec"
   build=(build --locked -Zbuild-std=core,alloc -Zjson-target-spec --profile "$profile" --target "$spec" --bin leviathan-efi "${features[@]}")
+  if [[ "$mode" == workstation-review ]]; then
+    [[ $# == 4 && ( $2 == request || $2 == assemble || $2 == handoff ) ]] || {
+      echo "Usage: $0 workstation-review request|assemble|handoff TRUST_DIR WORK_DIR" >&2
+      exit 2
+    }
+    unset CARGO_ENCODED_RUSTFLAGS
+    exec python3 scripts/release_custody.py "$2" "$3" "$4" "${build[@]}"
+  fi
   if [[ "$mode" == workstation-release ]]; then
+    python3 scripts/release_custody.py check-dev "$keys"
     # Do not reuse local dependency objects from a previous checkout.
     unset CARGO_ENCODED_RUSTFLAGS
     scratch=$(mktemp -d "$CARGO_TARGET_DIR/workstation.XXXXXX")
