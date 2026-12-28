@@ -86,7 +86,7 @@ impl Editor {
             self.confirm = None;
             c.confirm_delete = false;
             c.ui_dirty = true;
-            if !self.open {
+            if !self.open && vol.available() {
                 c.reload_browser(vol);
             }
             return true;
@@ -123,6 +123,11 @@ impl Editor {
             }
             return true;
         }
+        if matches!(key, F2 | F4) && !vol.available() {
+            self.confirm = None;
+            self.msg = "Stop playback and wait for silence before USB save/load.";
+            return true;
+        }
         if self.confirm.take() != Some(key) && matches!(key, F4 | F8 | F12) {
             self.confirm = Some(key);
             self.msg = match key {
@@ -137,7 +142,9 @@ impl Editor {
         match key {
             Escape => {
                 self.open = false;
-                c.reload_browser(vol);
+                if vol.available() {
+                    c.reload_browser(vol);
+                }
             }
 
             Up => self.row = (r + 15) % 16,
@@ -350,6 +357,11 @@ impl Editor {
     pub fn capture(&mut self, pcm: &[[i16; 2]; crate::hda::HDA_QUANTUM_FRAMES], playing: bool) {
         self.rec.capture(pcm, playing)
     }
+    #[cfg(feature = "l14")]
+    pub fn take_pending(&self) -> bool {
+        self.rec.active()
+    }
+
     pub fn finish_take(&mut self, vol: &mut dyn FatVolume) {
         if let Some(m) = self.rec.finish(vol) {
             self.msg = m;

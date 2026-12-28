@@ -7,6 +7,134 @@ use leviathan_efi::console::{tracker::Editor, ConsoleKey};
 use leviathan_efi::hda::{HdaDumpFilter, HDA_QUANTUM_FRAMES};
 use rnet_efi::uefi_ffi::{EfiBootServices, GopFbInfo};
 
+use leviathan_efi::fat_fs::FatFsError;
+
+// One pause for an entire operation (including verification and directory refresh).
+struct SessionVolume<'a> {
+    disk: &'a mut dyn FatVolume,
+    card: Option<&'a mut HdaController>,
+    busy: bool,
+    blocked: bool,
+    paused: bool,
+    failed: bool,
+}
+
+impl SessionVolume<'_> {
+    fn access(&mut self) -> Result<&mut dyn FatVolume, FatFsError> {
+        if self.busy {
+            self.blocked = true;
+            return Err(FatFsError::ReadOnlyOrDenied);
+        }
+        if let Some(card) = &mut self.card {
+            if !self.paused {
+                self.paused = true;
+                self.failed = !card.pause_for_usb();
+            }
+            if self.failed {
+                return Err(FatFsError::IoFailure);
+            }
+        }
+        Ok(self.disk)
+    }
+}
+
+impl FatVolume for SessionVolume<'_> {
+    fn available(&self) -> bool {
+        !self.busy
+    }
+    fn volatile(&self) -> bool {
+        self.disk.volatile()
+    }
+    fn list_dir(
+        &mut self,
+        path: &str,
+        out: &mut [FatDirEntry; MAX_DIR_ENTRIES],
+    ) -> Result<usize, FatFsError> {
+        self.access()?.list_dir(path, out)
+    }
+    fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, FatFsError> {
+        self.access()?.read_file(path, out)
+    }
+    fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), FatFsError> {
+        self.access()?.write_file(path, data)
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), FatFsError> {
+        self.access()?.mkdir(path)
+    }
+    fn delete_path(&mut self, path: &str) -> Result<(), FatFsError> {
+        self.access()?.delete_path(path)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Turn {
+    start: u64,
+    audio: u64,
+    controls: u64,
+    display: u64,
+    usb: u64,
+    playing: bool,
+    check: bool,
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    events: [(u64, Turn); 16],
+    count: usize,
+    max_display: u64,
+    max_usb: u64,
+    pauses: u32,
+    blocked: u32,
+    failures: u32,
+}
+impl Diagnostics {
+    fn xrun(&mut self, now: u64, previous: Turn) {
+        if let Some(slot) = self.events.get_mut(self.count) {
+            *slot = (now, previous);
+        }
+        self.count += 1;
+    }
+    fn log(&self, sink: &mut Sink) {
+        sink.log(format_args!("USB timing pauses={} blocked={} pause_failures={} max_usb_us={} max_display_us={} xrun_events={} omitted={}",self.pauses,self.blocked,self.failures,self.max_usb,self.max_display,self.count,self.count.saturating_sub(self.events.len())));
+        for &(at, t) in self.events.iter().take(self.count) {
+            sink.log(format_args!("HDA xrun at_us={at} gap_us={} audio_us={} controls_us={} usb_us={} display_us={} playing={} check={}",at.saturating_sub(t.start),t.audio,t.controls,t.usb,t.display,t.playing,t.check));
+        }
+    }
+}
+
+// Pause lazily so ordinary editing and polling never interrupt the stream.
+fn with_disk(
+    card: Option<&mut HdaController>,
+    disk: &mut dyn FatVolume,
+    busy: bool,
+    diag: &mut Diagnostics,
+    turn: &mut Turn,
+    action: impl FnOnce(&mut dyn FatVolume),
+) -> bool {
+    let mut io = SessionVolume {
+        disk,
+        card,
+        busy,
+        blocked: false,
+        paused: false,
+        failed: false,
+    };
+    let start = io.card.as_mut().map_or(0, |c| c.poll_clock_us());
+    action(&mut io);
+    if io.paused {
+        if let Some(card) = io.card {
+            card.resume_after_usb();
+            let elapsed = card.poll_clock_us().saturating_sub(start);
+            turn.usb += elapsed;
+            diag.max_usb = diag.max_usb.max(elapsed);
+            diag.pauses += 1;
+            diag.failures += u32::from(io.failed);
+        }
+    }
+    diag.blocked += u32::from(io.blocked);
+    io.blocked
+}
+
 unsafe fn map_audio(pci: *mut EfiPciIo, sink: &mut Sink) -> Option<HdaDmaLayout> {
     // EFI_PCI_IO_PROTOCOL, common buffer. Retain this allocation and mapping
     // for the life of the guest, including a failed codec probe. The laptop
@@ -265,6 +393,8 @@ pub(super) unsafe fn run(
     let mut muted = false;
     let mut off = false;
     let mut last_ui = 0;
+    let mut diag = Diagnostics::default();
+    let mut turn = Turn::default();
     let mut soft_us = 0u64;
     let mut no_progress = 0usize;
     let mut monitor_peak = 0u16;
@@ -336,6 +466,14 @@ pub(super) unsafe fn run(
             // Detect a ring lap, including stalls inside this batch. A
             // stalled poll must not keep replaying stale audio.
             let elapsed = card.poll_clock_us().saturating_sub(us);
+            if card.xruns() != before {
+                diag.xrun(us, turn);
+            }
+            turn = Turn {
+                start: us,
+                audio: elapsed,
+                ..Turn::default()
+            };
             overload = (was_ringing || ringing != 0)
                 && (card.xruns() != before
                     || elapsed >= (leviathan_efi::hda::HDA_PERIOD_COUNT as u64 - 1) * 1_333);
@@ -378,7 +516,13 @@ pub(super) unsafe fn run(
                 dsp.record_quantum_duration_us(us);
             }
         }
-        tracker.finish_take(vol);
+        let busy =
+            hda.is_some() && (dsp.playing() || check_start.is_some() || ringing != 0 || jack_open);
+        if !busy && tracker.take_pending() {
+            with_disk(hda.as_mut(), vol, false, &mut diag, &mut turn, |disk| {
+                tracker.finish_take(disk)
+            });
+        }
         let xruns = hda.as_ref().map_or(saved_xruns, HdaController::xruns);
         let timing = dsp.audio_timing(xruns);
         let word = dsp.local_word();
@@ -459,17 +603,26 @@ pub(super) unsafe fn run(
                         level_changes += 1;
                         tracker.cancel_confirmation();
                     }
-                    _ if tracker.input(key, &mut dsp, vol, &mut console) => {}
-                    _ => console.handle_key(
-                        key,
-                        &mut router,
-                        &mut dsp,
-                        vol,
-                        word,
-                        timing,
-                        stats,
-                        now,
-                    ),
+                    _ => {
+                        let blocked =
+                            with_disk(hda.as_mut(), vol, busy, &mut diag, &mut turn, |disk| {
+                                if !tracker.input(key, &mut dsp, disk, &mut console) {
+                                    console.handle_key(
+                                        key,
+                                        &mut router,
+                                        &mut dsp,
+                                        disk,
+                                        word,
+                                        timing,
+                                        stats,
+                                        now,
+                                    );
+                                }
+                            });
+                        if blocked {
+                            console.push_log_line("USB busy: stop playback, wait for silence and retry. F5 refreshes files.");
+                        }
+                    }
                 }
             }
         }
@@ -519,6 +672,10 @@ pub(super) unsafe fn run(
                 router.set_hda_topology(*card.topology());
             }
         }
+        let ui_start = hda.as_mut().map_or(now, |c| c.poll_clock_us());
+        turn.controls = ui_start.saturating_sub(now + turn.audio + turn.usb);
+        turn.playing = dsp.playing();
+        turn.check = check_start.is_some();
         let _ = console.poll_idle_blank(&mut router, now);
         if !console.is_screen_blanked()
             && (console.is_ui_dirty() || now.saturating_sub(last_ui) >= 100_000)
@@ -538,7 +695,11 @@ pub(super) unsafe fn run(
             }
             last_ui = now;
         }
-        console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET);
+        console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET.min(32));
+        if let Some(card) = &mut hda {
+            turn.display = card.poll_clock_us().saturating_sub(ui_start);
+            diag.max_display = diag.max_display.max(turn.display);
+        }
         // On the HP, one 1,333 us block took ~977 us. Sleep only on
         // empty polls so a busy tracker can catch up after firmware work.
         if n == 0 {
@@ -550,6 +711,7 @@ pub(super) unsafe fn run(
     if let Some(card) = &mut hda {
         stop_audio(card, sink, monitor_peak, bs);
     }
+    diag.log(sink);
     if hp {
         sink.log(format_args!(
             "HP21 verified transitions open={opens} mute={closes}"
@@ -621,4 +783,73 @@ pub(super) unsafe fn boot_display(st: *mut EfiSystemTable) -> Option<GopFbInfo> 
             format,
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn busy_disk_preserves_files_and_cached_navigation() {
+    let mut disk = MemFatVolume::new();
+    disk.write_file("/OLD", b"ok").unwrap();
+    let mut diag = Diagnostics::default();
+    let mut turn = Turn::default();
+    let mut editor = Editor::default();
+    let mut console = WorkstationConsole::new(None);
+    let mut dsp = BareMetalDspEngine::new_boot_demo();
+    editor.start_workstation(&mut dsp, &mut disk);
+    assert!(!with_disk(
+        None,
+        &mut disk,
+        true,
+        &mut diag,
+        &mut turn,
+        |v| {
+            for key in [
+                ConsoleKey::F2,
+                ConsoleKey::F4,
+                ConsoleKey::F4,
+                ConsoleKey::F3,
+                ConsoleKey::F3,
+                ConsoleKey::Escape,
+            ] {
+                assert!(editor.input(key, &mut dsp, v, &mut console));
+            }
+        }
+    ));
+    assert!(with_disk(
+        None,
+        &mut disk,
+        true,
+        &mut diag,
+        &mut turn,
+        |v| {
+            assert!(v
+                .list_dir("/", &mut [FatDirEntry::empty(); MAX_DIR_ENTRIES])
+                .is_err());
+            assert!(v.read_file("/OLD", &mut [0; 2]).is_err());
+            assert!(v.write_file("/OLD", b"no").is_err());
+            assert!(v.mkdir("/NEW").is_err());
+            assert!(v.delete_path("/OLD").is_err());
+        }
+    ));
+    let mut buf = [0; 2];
+    assert_eq!(disk.read_file("/OLD", &mut buf), Ok(2));
+    assert_eq!(&buf, b"ok");
+}
+
+#[cfg(test)]
+#[test]
+fn xrun_history_is_bounded_and_keeps_first_stall() {
+    let mut diag = Diagnostics::default();
+    for i in 0..20 {
+        diag.xrun(
+            50_000 + i,
+            Turn {
+                display: 49_000 + i,
+                ..Turn::default()
+            },
+        );
+    }
+    assert_eq!(diag.count, 20);
+    assert_eq!(diag.events[0].0, 50_000);
+    assert_eq!(diag.events[15].1.display, 49_015);
 }

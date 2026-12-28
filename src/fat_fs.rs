@@ -122,6 +122,10 @@ impl FatDirEntry {
 /// Abstract FAT32 / boot-partition filesystem interface shared by UEFI firmware
 /// (`UefiFatVolume`) and deterministic host / RAM fallback tests (`MemFatVolume`).
 pub trait FatVolume {
+    /// A real-time session can temporarily prohibit synchronous firmware calls.
+    fn available(&self) -> bool {
+        true
+    }
     fn volatile(&self) -> bool {
         false
     }

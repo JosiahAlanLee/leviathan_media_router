@@ -41,3 +41,32 @@ USB power off frames=0 xruns=1 misses=Some(0)
 - KVM with the emulated HDA codec played about 23 seconds of the score with zero xruns and zero deadline misses. Silent startup without an audio device and alternate-slot score save also passed.
 - Captured checks at 4% and 2% peaked at 96 and 48 respectively. Rapid repeated K presses generated one burst. Space shortened a check to about 150 ms, and a check at 0% produced no burst.
 - Backslash triggered manual cutout. A separate 145 ms VM stall triggered overload cutout. KVM uses a different codec and cannot verify the HP analog path.
+
+## Follow-up test with timing diagnostics
+
+Keep headphones disconnected. Leave the HP at 0% MUTED. Use F5 in the tracker to loop a pattern for 15 seconds. During playback, press F3 to show cached files, F5 to check that refresh is refused, then F3 to return. Press Space to stop, wait a second and use F3, F5 to refresh at rest. Shut down with F10 twice. On a separate boot repeat the stopped 2% K check above, waiting one second after K before leaving the tracker.
+
+The offline workstation skips automatic browser reads while busy. Stop playback and let the monitor drain before saving, loading or using shell file commands. Retry blocked commands manually. Completed recording writes wait for silence. At rest the first filesystem access pauses the silent DMA stream, then resumes it after the operation, including on file errors.
+
+Compare the two new LEV logs with LEV0006 and LEV0007. Look for nonzero pauses, zero pause_failures, xruns and misses, and a verified shutdown mute. The USB timing line reports maximum display and disk operation durations. Up to 16 HDA xrun lines give detection times since stream start, the preceding poll gap, audio, controls, disk and display times in microseconds, and transport/check state. These are observations at polling boundaries. Gaps also include firmware stalls and idle time. Extra events are counted as omitted. Diagnostics stay in memory until shutdown.
+
+## HP follow-up results (LEV0008.TXT)
+
+The returned offline `l14-sse2` executable matched the build with SHA-256 `f6db8422ef4ca3a432c8376db292639272bab891ce96d65bfc9071ceaf26c117`.
+
+The HP rendered 17,505 music blocks (23.34 seconds at 48 kHz) with **zero HDA xruns and zero DSP deadline misses**. The two earlier boots each logged one xrun. This single clean run does not isolate the cause. The monitor stayed at 0%, the jack stayed closed and shutdown mute verification passed. No tone or analog output was tested on this build.
+
+The longest display update took 443 µs. Three USB operations paused DMA with no reported pause failures. The longest operation took 40 µs. The blocked counter covers requests reaching the volume guard. The UI can skip a refresh before it reaches the guard.
+
+```text
+HP21 stop mute_verified=true
+HDA stop lpib=1492 status=0x20 monitor_peak=0 xruns=0
+USB timing pauses=3 blocked=0 pause_failures=0 max_usb_us=40 max_display_us=443 xrun_events=0 omitted=0
+HP21 verified transitions open=0 mute=0
+Monitor keys=0 last_user_gain=0 zero_requests=0
+Check peak=0 alternate=0 selected=0 ring=32
+Monitor checks=0 music_blocks=17505 music_peak=0 mix_peak=4321 gain=0 mean_us=963 max_us=1173 sse2=true
+USB power off frames=2207744 xruns=0 misses=Some(0)
+```
+
+Host checks passed 33 tests with `host-check` and 37 with `host-check,l14`. KVM playback, save, refresh and tone checks completed with no xruns or DSP misses. In a separate run, suspending the emulator process for about 160 ms produced one timestamped xrun with a 161,292 µs poll gap.

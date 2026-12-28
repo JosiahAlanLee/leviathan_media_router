@@ -6,8 +6,8 @@
 //! Real-time audio protection: [`WorkstationConsole`] diffs an in-RAM character
 //! cell shadow grid (`front` vs. `back`) and flushes at most
 //! [`DEFAULT_DIRTY_CELL_BUDGET`] (`128`) modified `8×12` / `16×24` glyph cells
-//! per main-loop turn via `write_volatile`, keeping PCIe VRAM MMIO bursts well
-//! under `150 us` so the `1.333 ms` 48 kHz Intel HDA DMA ring never underruns.
+//! per main-loop turn via `write_volatile`. Background sweeps use separate bounded
+//! strips so audio polling can run between framebuffer writes.
 
 use alloc::boxed::Box;
 pub mod tracker;
@@ -212,7 +212,7 @@ pub struct WorkstationConsole {
     origin_x: u32,
     origin_y: u32,
     palette: [u32; PALETTE_LEN],
-    margins_cleared: bool,
+    margin_y: u32,
     screen_blanked: bool,
     blank_clear_y: u32,
     blank_timeout_secs: u32,
@@ -309,7 +309,7 @@ impl WorkstationConsole {
             origin_x,
             origin_y,
             palette,
-            margins_cleared: false,
+            margin_y: 0,
             screen_blanked: false,
             blank_clear_y: 0,
             blank_timeout_secs: 0,
@@ -448,7 +448,7 @@ impl WorkstationConsole {
         if blanked {
             self.blank_clear_y = 0;
         } else {
-            self.margins_cleared = false;
+            self.margin_y = 0;
             self.scan_cursor = 0;
             for r in 0..MAX_GRID_ROWS {
                 for c in 0..MAX_GRID_COLS {
@@ -645,6 +645,10 @@ impl WorkstationConsole {
                 return;
             }
             ConsoleKey::F5 => {
+                if !vol.available() {
+                    self.push_log_line("USB busy: stop playback before F5. Showing cached files.");
+                    return;
+                }
                 self.reload_browser(vol);
                 self.push_log_line("OK FS refreshed");
                 return;
@@ -1958,38 +1962,35 @@ impl WorkstationConsole {
         }
     }
 
-    /// Flushes at most `max_cells` modified glyph cells from `back` to the UEFI
-    /// GOP linear framebuffer via `write_volatile`, returning the number of cells
-    /// blitted during this call.
+    /// Return work units (scanlines during background passes, otherwise glyphs).
+    /// Zero means synchronized or no budget. Never combine both passes in one turn.
     pub fn flush_dirty_to_gop(&mut self, max_cells: usize) -> usize {
         let fb = match self.fb {
-            Some(info) => info,
-            None => return 0,
+            Some(info) if max_cells > 0 => info,
+            _ => return 0,
         };
-        if self.screen_blanked {
-            if max_cells == 0 || self.blank_clear_y >= fb.height {
-                return 0;
+        let blank = self.screen_blanked;
+        let y = if blank {
+            self.blank_clear_y
+        } else {
+            self.margin_y
+        };
+        if y < fb.height {
+            // Budget for full-width writes even on rows with narrow sidebars.
+            let pixels = max_cells.saturating_mul(96 * (self.scale as usize).pow(2));
+            let rows = (pixels / fb.width.max(1) as usize).clamp(1, 32) as u32;
+            let end = y.saturating_add(rows).min(fb.height);
+            if blank {
+                self.fill_rect_mmio(fb, 0, y, fb.width, end - y, pack_rgb(fb.format, 0, 0, 0));
+                self.blank_clear_y = end;
+            } else {
+                self.paint_margins(fb, y, end);
+                self.margin_y = end;
             }
-            let pixel_budget =
-                max_cells.saturating_mul(96 * (self.scale as usize) * (self.scale as usize));
-            let rows_step = ((pixel_budget / (fb.width.max(1) as usize)).clamp(4, 32)) as u32;
-            let y_end = self.blank_clear_y.saturating_add(rows_step).min(fb.height);
-            let black = pack_rgb(fb.format, 0, 0, 0);
-            self.fill_rect_mmio(
-                fb,
-                0,
-                self.blank_clear_y,
-                fb.width,
-                y_end - self.blank_clear_y,
-                black,
-            );
-            let swept = (y_end - self.blank_clear_y) as usize;
-            self.blank_clear_y = y_end;
-            return swept;
+            return (end - y) as usize;
         }
-        if !self.margins_cleared {
-            self.paint_outer_margins_once(fb);
-            self.margins_cleared = true;
+        if blank {
+            return 0;
         }
         let total = self.rows.saturating_mul(self.cols);
         if total == 0 || max_cells == 0 {
@@ -2059,22 +2060,17 @@ impl WorkstationConsole {
         }
     }
 
-    fn paint_outer_margins_once(&self, fb: GopFbInfo) {
-        let s = self.scale;
-        let used_w = (self.cols as u32).saturating_mul(8 * s);
-        let used_h = (self.rows as u32).saturating_mul(12 * s);
+    fn paint_margins(&self, fb: GopFbInfo, start: u32, end: u32) {
+        let right = self.origin_x + self.cols as u32 * 8 * self.scale;
+        let bottom = self.origin_y + self.rows as u32 * 12 * self.scale;
         let bg = self.palette[COL_BG_DARK as usize];
-        // Top & bottom bars
-        self.fill_rect_mmio(fb, 0, 0, fb.width, self.origin_y, bg);
-        let bot_y = self.origin_y.saturating_add(used_h);
-        if bot_y < fb.height {
-            self.fill_rect_mmio(fb, 0, bot_y, fb.width, fb.height - bot_y, bg);
-        }
-        // Left & right sidebars
-        self.fill_rect_mmio(fb, 0, self.origin_y, self.origin_x, used_h, bg);
-        let right_x = self.origin_x.saturating_add(used_w);
-        if right_x < fb.width {
-            self.fill_rect_mmio(fb, right_x, self.origin_y, fb.width - right_x, used_h, bg);
+        for y in start..end {
+            if y < self.origin_y || y >= bottom {
+                self.fill_rect_mmio(fb, 0, y, fb.width, 1, bg);
+            } else {
+                self.fill_rect_mmio(fb, 0, y, self.origin_x, 1, bg);
+                self.fill_rect_mmio(fb, right, y, fb.width.saturating_sub(right), 1, bg);
+            }
         }
     }
 
@@ -2406,6 +2402,40 @@ mod tests {
     }
 
     #[test]
+    fn hp_initial_and_wake_background_are_incremental() {
+        let mut vram = vec![u32::MAX; 1376 * 768];
+        let fb = GopFbInfo {
+            fb_base_phys: vram.as_mut_ptr() as u64,
+            fb_size_bytes: vram.len() * 4,
+            width: 1366,
+            height: 768,
+            stride_pixels: 1376,
+            format: GopPixelFormat::Bgrx8,
+        };
+        let mut console = WorkstationConsole::new(Some(fb));
+        for _ in 0..2 {
+            vram.fill(u32::MAX);
+            assert_eq!(console.flush_dirty_to_gop(0), 0);
+            assert_eq!(console.margin_y, 0);
+            let rows = console.flush_dirty_to_gop(32);
+            assert!((1..=32).contains(&rows));
+            assert!(vram[rows * 1376..].iter().all(|&x| x == u32::MAX));
+            for _ in 0..1200 {
+                if console.flush_dirty_to_gop(32) == 0 {
+                    break;
+                }
+            }
+            assert_eq!(console.flush_dirty_to_gop(32), 0);
+            for row in vram.chunks_exact(1376) {
+                assert!(row[..1366].iter().all(|&x| x != u32::MAX));
+                assert!(row[1366..].iter().all(|&x| x == u32::MAX));
+            }
+            console.set_screen_blanked(true);
+            console.set_screen_blanked(false);
+        }
+    }
+
+    #[test]
     fn shell_and_browser_save_load_navigate_and_flush_bounded_gop_cells() {
         let mut vram = vec![0u32; 800 * 600];
         let fb = GopFbInfo {
@@ -2591,11 +2621,11 @@ mod tests {
         // Refresh shadow grid and verify bounded 128-cell dirty flush writes GOP pixels cleanly!
         console.refresh_shadow_grid(&router, &dsp, 2, Some(0x55), timing, heap, 100_000);
         let first_flush = console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET);
-        assert_eq!(first_flush, DEFAULT_DIRTY_CELL_BUDGET);
+        assert!((1..=32).contains(&first_flush));
         let mut guard_turns = 0usize;
         while console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET) > 0 {
             guard_turns += 1;
-            assert!(guard_turns < 64);
+            assert!(guard_turns < 160);
         }
         // Once synced, unchanged grid performs 0 MMIO writes!
         assert_eq!(console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET), 0);

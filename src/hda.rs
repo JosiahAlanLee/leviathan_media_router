@@ -1814,6 +1814,31 @@ impl HdaController {
         }
     }
 
+    /// Pause a silent cyclic stream without resetting its buffer or cursor.
+    #[cfg(feature = "l14")]
+    pub fn pause_for_usb(&mut self) -> bool {
+        self.stop_output();
+        let ctl = self.out_sd_base + SD_CTL_BYTE0;
+        let start = self.poll_clock_us();
+        // SAFETY: same mapped stream descriptor as stop_output.
+        while unsafe { self.r8(ctl) } & 2 != 0 {
+            if self.poll_clock_us().saturating_sub(start) >= 1000 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "l14")]
+    pub fn resume_after_usb(&mut self) {
+        // WALCLK keeps running while DMA is stopped. Preserve elapsed wall time
+        // but exclude the paused interval from the next ring wrap estimate.
+        unsafe {
+            self.clock.sample(self.r32(REG_WALCLK));
+            self.w8(self.out_sd_base + SD_CTL_BYTE0, 2);
+        }
+    }
+
     /// Drive and verify the HP jack independently of stream RUN and PCM gain.
     #[cfg(feature = "l14")]
     pub fn hp15_output(&mut self, open: bool, mut delay: impl FnMut(u64)) -> Result<(), HdaError> {
