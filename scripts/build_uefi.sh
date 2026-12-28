@@ -131,4 +131,7 @@ gzip -n -9 -c "$name.img" > "$name.img.gz"
 (cd "$stage" && zip -Xq "$tmp/$name-usb.zip" EFI/BOOT/BOOTX64.EFI RNET.TAG)
 mv "$tmp/$name-usb.zip" .
 
+if [[ "$mode" == workstation-release ]]; then
+  python3 ../../scripts/workstation_package.py "$name" "$stage/EFI/BOOT/BOOTX64.EFI"
+fi
 echo "Built target/uefi/$name.img.gz and target/uefi/$name-usb.zip"

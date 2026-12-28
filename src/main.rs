@@ -53,6 +53,8 @@ compile_error!("leviathan-efi targets x86_64 UEFI.");
 pub mod snp_qemu_boot {
     #[cfg(feature = "l14")]
     mod laptop;
+    #[cfg(feature = "workstation-release")]
+    mod memory;
     const LAPTOP: bool = cfg!(feature = "l14");
     use core::ffi::c_void;
     use core::fmt::{self, Write};
@@ -357,6 +359,8 @@ pub mod snp_qemu_boot {
                 return 2;
             }
             QEMU_HEAP.init(heap_phys as usize, HEAP_PAGES * PAGE_SIZE);
+            #[cfg(feature = "workstation-release")]
+            memory::report(bs, heap_phys, &mut sink);
         }
 
         #[cfg(feature = "l14")]

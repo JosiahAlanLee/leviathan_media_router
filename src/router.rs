@@ -3199,7 +3199,7 @@ fn parse_route_op(s: &str) -> Option<RouteOp> {
     None
 }
 
-fn parse_bpm_tenths(s: &str) -> Option<u32> {
+pub(crate) fn parse_bpm_tenths(s: &str) -> Option<u32> {
     if s.is_empty() {
         return None;
     }

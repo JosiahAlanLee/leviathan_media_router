@@ -106,13 +106,16 @@ bash scripts/workstation.sh
 
 The launcher boots without networking and creates a persistent `workstation.img` in `$XDG_DATA_HOME/leviathan-efi` (default `~/.local/share/leviathan-efi`). Rebuilding leaves that disk and its installed firmware alone. Pass an existing raw image as the first argument to open another disk. Close the guest before copying or editing its disk externally.
 
-**First song.** Press F3, then F12 twice for an empty grid. Enter Z, X, C and B. Press F5 to loop it. Use F3 to return to the shell and type `BPM 100` or `LANE 0 MACHINE fm4`. Return to the grid with F3. Every change is live.
+**First song.** Press F3, then F12 twice for an empty grid. Enter Z, X, C and B. Press F5 to loop it. Press Enter, type `100`, then press Enter again to change the tempo. Use F3 to return to the shell and type `LANE 0 MACHINE fm4`. Return to the grid with F3. Every change is live.
 
 | Tracker keys | Action |
 | --- | --- |
 | Arrows, Home, End, Page Up/Down | Move between lanes and rows, jump to the top or bottom, change pattern |
 | Z S X D C V G B H N J M and Q 2 W 3 E R 5 T 6 Y 7 U | Two chromatic octaves from C4 |
 | Comma / slash, 0, period | Lower / raise octave, cycle advance through 1/2/4/8/0, skip ahead |
+| A / F | Undo / redo a grid edit. The numbers next to the shortcuts show how many steps are available. |
+| I / O | Slow down / speed up by 1 BPM, including during playback |
+| Enter | Type 20–300 BPM with up to one decimal place. Enter applies, Escape cancels, Backspace corrects and Delete clears the entry. F2 saves tempo with the score. |
 | Delete / Backspace | Clear cell / clear and advance |
 | Tab, minus / equals | Select and decrease / increase velocity, gate, chance, sound lock, swing, playback rate or lane level |
 | [ and ], 9 | Select a named sound parameter, clear that lock on this step. Gold asterisks mark locked notes. Velocities display in hex. |
@@ -123,6 +126,8 @@ The launcher boots without networking and creates a persistent `workstation.img`
 | F2 / F4 twice | Save score / load latest valid score, stopped |
 | P / Escape during recording | Play the order into a stereo WAV / cancel the take |
 | F3 | Switch to the shell and FAT browser. Tab changes pane. |
+
+**Undo and redo.** A and F work from the grid. In the order editor they still enter pattern IDs. Accepting an order or tempo, pasting, clearing a pattern or clearing the whole bank counts as one edit. Notes, locks, timing, lane levels and mutes are reversible too. Undoing or redoing a bank clear leaves playback stopped. Moving, copying and saving keep redo available. A new edit discards the redo branch. F2 saves the current score, and a successful load starts a fresh history. History stays in RAM for up to 32 edits or 32 stored patterns, whichever fills first. A bank clear uses 16 stored patterns.
 
 Each volume holds one tracker project. The grid's F2 alternates between `SCOREA.LVT` and `SCOREB.LVT` and checks readback. F4 checks the version, CRC and contents, then recovers the newest valid generation. LVT1 stores sixteen 16-row patterns, the order, tempo, fill, ByteBus words, mixer, lane patches and all eight per-step sound locks. Gate, swing and lock values use whole percentages. Shell F2 still saves `LIVE.CFG`, a control snapshot for the router and mixer. Use tracker F2 to preserve music. Only use trusted boot media. Loaded config scripts can issue instrument commands including routing changes.
 

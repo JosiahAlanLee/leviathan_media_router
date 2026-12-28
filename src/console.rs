@@ -2164,6 +2164,7 @@ fn put_pixel_mmio(fb: GopFbInfo, x: u32, y: u32, raw_pixel: u32) {
     }
 }
 
+#[derive(Debug)]
 struct StackStr<const N: usize> {
     buf: [u8; N],
     len: usize,

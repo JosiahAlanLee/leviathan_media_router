@@ -14,6 +14,13 @@ esac
 p=${RNET_VM_PREFIX:-/usr}
 export PATH="$p/bin:$PATH"
 fw=${OVMF_DIR:-$p/share/OVMF}
+code="$fw/OVMF_CODE_4M.secboot.fd"
+vars="$fw/OVMF_VARS_4M.fd"
+if [[ ! -f "$code" && ! -f "$vars" ]]; then
+    code="$fw/OVMF_CODE.secboot.fd"
+    vars="$fw/OVMF_VARS.fd"
+fi
+sha256sum "$code" "$vars"
 if [[ "$profile" == workstation-release ]]; then
     trusted="${XDG_DATA_HOME:-$HOME/.local/share}/leviathan-efi/dev-signing/db.pem"
     python3 "$repo/scripts/workstation_provenance.py" verify . "$trusted"
@@ -33,7 +40,7 @@ for role in PK KEK; do
     openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 7 \
       -subj "/CN=Disposable OVMF $role/" -keyout /dev/null -out "$role.pem" 2> "$role.log"
 done
-virt-fw-vars -i "$fw/OVMF_VARS_4M.fd" --set-pk "$guid" PK.pem \
+virt-fw-vars -i "$vars" --set-pk "$guid" PK.pem \
   --add-kek "$guid" KEK.pem --add-db "$guid" ../db.pem --sb -o enrolled.fd
 virt-fw-vars -i enrolled.fd -p -v > enrollment.txt
 # Change a log message in a disposable test fixture, leaving the PE structure intact.
@@ -66,6 +73,10 @@ for mode in "${modes[@]}"; do
     fi
     {
       sleep 8
+      if [[ $mode == signed && "$profile" == workstation-release ]]; then
+          echo "info registers"
+          echo "info mem"
+      fi
       echo "screendump $mode.ppm"
       sleep .5
       if [[ $mode == unsupported || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
@@ -88,8 +99,11 @@ for mode in "${modes[@]}"; do
           echo "sendkey f10"; sleep .5
       elif [[ $mode == signed ]]; then
           if [[ "$profile" == workstation-release ]]; then
-              # Cancel shutdown, edit, save, reload and loop before recording a take.
-              for key in f3 esc z f2 f4 f4 f5; do echo "sendkey $key"; sleep .45; done
+              # Save the undone edit, then redo, clear the bank and undo the clear.
+              for key in f3 esc z a f2 f f12 f12 a f2 f4 f4 f5; do
+                  echo "sendkey $key"; sleep .4
+                  if [[ $key == f2 && ! -e undo.ppm ]]; then echo "screendump undo.ppm"; fi
+              done
               sleep 2
               echo "sendkey spc"; sleep .6
               echo "sendkey p"; sleep 11
@@ -107,7 +121,7 @@ for mode in "${modes[@]}"; do
       -machine q35,accel=kvm,smm=on -global driver=cfi.pflash01,property=secure,value=on \
       -cpu host -m 256 -nodefaults -no-reboot -display none -monitor stdio \
       -serial "file:$mode.serial" -nic none \
-      -drive "if=pflash,format=raw,readonly=on,file=$fw/OVMF_CODE_4M.secboot.fd" \
+      -drive "if=pflash,format=raw,readonly=on,file=$code" \
       -drive "if=pflash,format=raw,file=$mode.fd" \
       -device qemu-xhci,id=xhci -drive "file=$mode.img,format=raw,if=none,id=stick" \
       -device usb-storage,bus=xhci.0,drive=stick,bootindex=1 -device bochs-display,romfile= \
@@ -150,14 +164,31 @@ for mode in "${modes[@]}"; do
         grep -E 'music_blocks=[1-9]' signed.log
         if [[ "$profile" == workstation-release ]]; then
             grep 'PROFILE workstation-release tracker-only' signed.log
+            python3 "$repo/scripts/workstation_package.py" runtime signed.log signed.monitor "${WS_REQUIRE_MEMORY:-0}"
             grep 'monitor_peak=0' signed.log
             mcopy -i "$disk" ::/SCOREA.LVT .
+            mcopy -i "$disk" ::/SCOREB.LVT .
             mcopy -i "$disk" ::/TAKE00.WAV .
             python3 - <<'PY'
 from pathlib import Path
 import wave
-if not Path("SCOREA.LVT").read_bytes().startswith(b"LVT1"):
-    raise SystemExit("Missing tracker score header")
+import zlib
+def score(name, seq):
+    data = Path(name).read_bytes()
+    if data[:4] != b"LVT1" or int.from_bytes(data[4:8], "little") != seq:
+        raise SystemExit("Wrong tracker score generation")
+    if zlib.crc32(data[:-4]) != int.from_bytes(data[-4:], "little"):
+        raise SystemExit("Tracker score checksum failure")
+    return data[8:-4]
+
+before, after = score("SCOREA.LVT", 1), score("SCOREB.LVT", 2)
+# LVT1 payload: tempo, mask, fill, order length and IDs, eight lane
+# patches (machine, mixer, parameters), pattern timing and row automation.
+cell = 5 + before[4] + 8 * (1 + 8 + 8 * 4) + 2 + 2
+if before[cell] == after[cell] or after[cell] != (128 | 60) or (
+        before[:cell] != after[:cell] or before[cell+1:] != after[cell+1:]):
+    raise SystemExit("Undo/redo did not preserve the expected score")
+print("Verified undo, redo and bank restoration in both LVT1 slots")
 with wave.open("TAKE00.WAV") as wav:
     if wav.getparams()[:3] != (2, 2, 48000) or not any(wav.readframes(wav.getnframes())):
         raise SystemExit("Expected non-silent stereo PCM")

@@ -12,7 +12,7 @@
 
 ## Rehearse an external handoff
 
-Use the [workstation prerequisites](../README.md#restricted-workstation-release-candidate), OpenSSL 3 and three clean checkouts at the reviewed revisions. Use a trusted machine without concurrent writers. The review path needs no local signing key. The automated test creates its own disposable keys and exercises both acceptance and denial.
+Use the [workstation prerequisites](../README.md#restricted-workstation-release-candidate), OpenSSL 3, gcab, cabextract and three clean checkouts at the reviewed revisions. Use a trusted machine without concurrent writers. The review path needs no local signing key. The automated test creates its own disposable keys and exercises both acceptance and denial.
 
 ```sh
 RUSTC_BOOTSTRAP=1 bash scripts/test_release_custody.sh
@@ -22,7 +22,7 @@ For a manual rehearsal, set TRUST to an external directory containing exactly on
 
 1. Run `RUSTC_BOOTSTRAP=1 bash scripts/build_uefi.sh workstation-review request "$TRUST" "$WORK"`. Have the inventory reviewer check the source fingerprints, licenses and notices, then sign workstation.spdx.json externally. Place the result in WORK as workstation.spdx.json.p7s.
 2. Run `RUSTC_BOOTSTRAP=1 bash scripts/build_uefi.sh workstation-review assemble "$TRUST" "$WORK"`. This rechecks the inputs, verifies the external signature and builds a fresh unsigned application. Both approvers independently compare review.json with the source commits, certificate fingerprints, evidence and unsigned.efi hash. Sign review.json independently and return security.p7s and release.p7s to WORK.
-3. Run `RUSTC_BOOTSTRAP=1 bash scripts/build_uefi.sh workstation-review handoff "$TRUST" "$WORK"`. The only exported file is rehearsal-only/BOOTX64.EFI. Check its SHA-256 against review.json. The embedded inventory remains signed. No CAB, upload, firmware enrollment or publishing action occurs.
+3. Run `RUSTC_BOOTSTRAP=1 bash scripts/build_uefi.sh workstation-review handoff "$TRUST" "$WORK"`. The only exported file is rehearsal-only/BOOTX64.EFI. Check its SHA-256 against review.json. The embedded inventory remains signed. The [package checks](final-packaging.md) also export an unsigned rehearsal-only.cab beside the directory. No upload, firmware enrollment or publishing action occurs.
 
 ## Production release register
 

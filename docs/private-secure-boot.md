@@ -34,3 +34,5 @@ Inspect enrollment.txt, the serial traces and signed.log in the printed evidence
 The workstation-release suite adds manual cutout, overload, missing-codec and unsupported-controller cases. See [offline HDA ownership and DMA shutdown](offline-dma.md).
 
 The development key checks require Python 3.11+, OpenSSL 3, an owner-only directory and owner-only regular files with one link. Keep both db.key and db.pem in the private directory restricted. The [release custody rehearsal](release-custody.md) uses separate public certificates and external approvals.
+
+See [final packaging and strict runtime verification](final-packaging.md) for the memory protection tests and firmware prerequisites.

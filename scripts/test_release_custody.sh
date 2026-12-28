@@ -19,7 +19,7 @@ reject() {
         echo "Unexpected success: $*" >&2
         exit 1
     fi
-    test ! -e "$work/rehearsal-only"
+    test ! -e "$work/rehearsal-only" && test ! -e "$work/rehearsal-only.cab"
     echo "PASS rejected $case_name"
 }
 approve() {
@@ -70,4 +70,5 @@ mv "$tmp/original.efi" "$work/unsigned.efi"
 review handoff
 cmp "$work/unsigned.efi" "$work/rehearsal-only/BOOTX64.EFI"
 test "$(ls -A "$work/rehearsal-only")" = BOOTX64.EFI
-echo "PASS single unsigned EFI handoff"
+cabextract -p "$work/rehearsal-only.cab" | cmp - "$work/unsigned.efi"
+echo "PASS single unsigned EFI handoff and flat CAB"

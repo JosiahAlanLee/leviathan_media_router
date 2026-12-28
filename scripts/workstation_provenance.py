@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from workstation_package import check_pair, check_usb
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target/uefi"
 INPUTS = "workstation.inputs.json"
@@ -97,6 +99,10 @@ def verify_bundle(folder, cert):
     verify_cms(sums, folder / "SHA256SUMS.p7s", cert)
     if sums.read_bytes() != checksums(folder) or digest(cert) != digest(folder / "db.pem"):
         raise SystemExit("Workstation artifact or certificate mismatch")
+    signed = (folder / "BOOTX64.EFI").read_bytes()
+    check_pair((folder / "unsigned.efi").read_bytes(), signed)
+    check_usb(signed, folder / "leviathan-private-usb.zip", folder / "signed.img")
+    print("Verified signed PE, reviewed application, ZIP and FAT payloads")
     subprocess.run(["sbverify", "--cert", cert, folder / "BOOTX64.EFI"], check=True)
     subprocess.run([sys.executable, ROOT / "scripts/workstation_inventory.py",
                     folder / "BOOTX64.EFI", cert, folder], check=True)

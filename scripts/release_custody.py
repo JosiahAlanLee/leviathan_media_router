@@ -7,11 +7,11 @@ import os
 from pathlib import Path
 import re
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
 
+from workstation_package import inspect_pe, make_cab
 from workstation_inventory import inventory, verify
 from workstation_provenance import INPUTS, NOTICES, ROOT, SPDX, digest, output, snapshot, verify_cms
 
@@ -49,19 +49,6 @@ def development_key(directory):
     pub = certificate(directory / "db.pem", development=True)
     require(pub == output("openssl", "pkey", "-in", directory / "db.key",
                           "-passin", "pass:", "-pubout"), "Development key mismatch")
-
-
-def unsigned_application(data):
-    require(len(data) >= 64 and data[:2] == b"MZ", "Missing DOS header")
-    pe = struct.unpack_from("<I", data, 60)[0]
-    opt = pe + 24
-    require(pe >= 64 and opt + 152 <= len(data) and data[pe:pe+6] == b"PE\0\0\x64\x86"
-            and struct.unpack_from("<H", data, pe + 20)[0] >= 152
-            and struct.unpack_from("<H", data, opt)[0] == 0x20b
-            and struct.unpack_from("<H", data, opt + 68)[0] == 10
-            and struct.unpack_from("<I", data, opt + 108)[0] >= 5,
-            "Expected x64 PE32+ EFI application")
-    require(data[opt+144:opt+152] == bytes(8), "EFI certificate table must be empty")
 
 
 def encode(record):
@@ -110,7 +97,7 @@ def rehearsal(action, trust, work, args):
             write_new(image, built.read_bytes())
 
     data = image.read_bytes()
-    unsigned_application(data)
+    inspect_pe(data, False)
     verify(image, certs["inventory"], work)
     record = dict(purpose="Leviathan custody rehearsal only", schema=1,
                   sources=json.loads(inputs[INPUTS])["sources"],
@@ -130,6 +117,7 @@ def rehearsal(action, trust, work, args):
         write_new(body, encode(record))
         for role in ("security", "release"):
             verify_cms(body, work / (role + ".p7s"), certs[role])
+    make_cab(work, data)
     dest = work / "rehearsal-only"
     dest.mkdir(mode=0o700)
     write_new(dest / "BOOTX64.EFI", data)

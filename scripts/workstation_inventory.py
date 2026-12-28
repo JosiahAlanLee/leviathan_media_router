@@ -4,12 +4,12 @@
 import datetime
 import json
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tomllib
 import uuid
 
+from workstation_package import inspect_pe
 from workstation_provenance import INPUTS, NOTICES, OUT, ROOT, SPDX, digest, verify_cms
 
 
@@ -75,17 +75,7 @@ def inventory(folder=OUT):
 def verify(image, cert, folder):
     folder = Path(folder)
     data = Path(image).read_bytes()
-    pe = struct.unpack_from("<I", data, 60)[0]
-    count, optional = struct.unpack_from("<H12xH", data, pe + 6)
-    sections = {}
-    for i in range(count):
-        offset = pe + 24 + optional + 40 * i
-        name, size, _, raw, start, flags = struct.unpack_from("<8sIIII12xI", data, offset)
-        if name.rstrip(b"\0") in (b".sbom", b".sbomsig"):
-            if (not size or size > raw or start + raw > len(data) or
-                    name.rstrip(b"\0") in sections or flags & 0xe0000000 != 0x40000000):
-                raise SystemExit("Invalid inventory section attributes")
-            sections[name.rstrip(b"\0")] = data[start:start + size]
+    sections = inspect_pe(data)
     body, sig = folder / SPDX, folder / (SPDX + ".p7s")
     if sections.get(b".sbom") != body.read_bytes() or sections.get(b".sbomsig") != sig.read_bytes():
         raise SystemExit("Embedded inventory differs from build evidence")
