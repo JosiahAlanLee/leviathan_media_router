@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Zero-stack, in-place heap-initialized 4-pattern `SongPlayer` + `SynthRack`
+//! Zero-stack, in-place heap-initialized 16-pattern `SongPlayer` + `SynthRack`
 //! 48 kHz 64-sample bare-metal DSP engine with live `TCP :9480` tempo/pattern/chain
 //! and per-lane `SynthRack` machine, level, pan, delay/FX send, mute, and macro
 //! parameter reconfiguration, ByteBus LAN synthesis modulation, and a 32-bin
@@ -25,8 +25,10 @@ use crate::router::{
     MIN_BPM_TENTHS, PAN_MAX_MILLIS, PAN_MIN_MILLIS, SEND_MAX_MILLIS,
 };
 
+mod project;
+
 /// Number of pre-allocated in-place patterns in the bare-metal boot score bank.
-pub const BOOT_PATTERN_COUNT: usize = 4;
+pub const BOOT_PATTERN_COUNT: usize = 16;
 /// Default boot tempo (`124.0 BPM` expressed in tenths of a BPM).
 pub const DEFAULT_BPM_TENTHS: u32 = 1_240;
 
@@ -42,8 +44,8 @@ const HIST_BIN_WIDTH_PERMILLE: u32 = 125;
 /// in heap/UEFI page memory via `Pattern::init` and `SynthRack::init` so neither
 /// type ever materializes on the small UEFI boot stack.
 pub struct BareMetalDspEngine {
-    player: SongPlayer,
-    patterns: Box<[Pattern; BOOT_PATTERN_COUNT]>,
+    pub(crate) player: SongPlayer,
+    pub(crate) patterns: Box<[Pattern; BOOT_PATTERN_COUNT]>,
     rack: Box<SynthRack>,
     channels: [LaneChannel; NUM_LANES],
     /// Exact integer milli-units `[level, pan, delay_send, fx_send]` per lane for
@@ -52,6 +54,8 @@ pub struct BareMetalDspEngine {
     audible_mask: u8,
     bpm_tenths: u32,
     chain_len: usize,
+    entries: [u8; MAX_CHAIN_ENTRIES],
+    once: Option<usize>,
     bus_clock_high: bool,
     bus_publications: u64,
     local_word: Option<u8>,
@@ -82,7 +86,7 @@ impl core::fmt::Debug for BareMetalDspEngine {
 }
 
 impl BareMetalDspEngine {
-    /// Allocates and initializes the 8-lane `SynthRack` and 4-pattern boot score bank
+    /// Allocates and initializes the 8-lane `SynthRack` and 16-pattern score bank
     /// in place at 48 kHz (`124.0 BPM`) without stack temporaries.
     pub fn new_boot_demo() -> Self {
         let bpm = f64::from(DEFAULT_BPM_TENTHS) / 10.0;
@@ -159,6 +163,8 @@ impl BareMetalDspEngine {
             audible_mask: ALL_LANES_AUDIBLE,
             bpm_tenths: DEFAULT_BPM_TENTHS,
             chain_len: 1,
+            entries: [0; MAX_CHAIN_ENTRIES],
+            once: None,
             bus_clock_high: false,
             bus_publications: 0,
             local_word: None,
@@ -172,6 +178,21 @@ impl BareMetalDspEngine {
     }
 
     #[inline]
+    pub(crate) fn order(&self) -> &[u8] {
+        &self.entries[..self.chain_len]
+    }
+    pub(crate) fn play_once(&mut self) {
+        self.set_playing(false);
+        self.launch_chain();
+        self.reset_transport();
+        self.rack.reset_voices();
+        self.once = Some(self.chain_len);
+        self.set_playing(true);
+    }
+
+    pub const fn playing(&self) -> bool {
+        self.player.evaluator.playing
+    }
     pub const fn bpm_tenths(&self) -> u32 {
         self.bpm_tenths
     }
@@ -267,15 +288,27 @@ impl BareMetalDspEngine {
         let pattern_slice = self.patterns.as_slice();
 
         for slot in out_pcm.iter_mut() {
-            let (cv, retrigger) = self.player.step_sample(pattern_slice);
+            let (mut cv, retrigger) = self.player.step_sample(pattern_slice);
+            // Count pattern starts, including repeated IDs. Suppress the first
+            // sample of the next pass but let the synth release its tails.
+            if retrigger {
+                match self.once {
+                    Some(0) => {
+                        self.player.evaluator.playing = false;
+                        self.once = None;
+                        cv = Default::default();
+                    }
+                    Some(n) => self.once = Some(n - 1),
+                    None => {}
+                }
+            }
             if retrigger {
                 self.rack.retrigger_gates();
             }
             if cv.run_v > 2.5_f32 {
                 let high = cv.bytebus_v[8] > 5.0_f32;
                 if high && !self.bus_clock_high {
-                    self.bus_publications =
-                        self.bus_publications.saturating_add(1).min(MAX_VALUE);
+                    self.bus_publications = self.bus_publications.saturating_add(1).min(MAX_VALUE);
                 }
                 self.bus_clock_high = high;
 
@@ -345,8 +378,7 @@ impl BareMetalDspEngine {
         for (idx, &count) in self.load_hist.iter().enumerate() {
             acc += u64::from(count);
             if acc >= target {
-                let upper =
-                    ((idx as u32 + 1) * HIST_BIN_WIDTH_PERMILLE).min(MAX_LOAD_P99_PERMILLE);
+                let upper = ((idx as u32 + 1) * HIST_BIN_WIDTH_PERMILLE).min(MAX_LOAD_P99_PERMILLE);
                 return Some(upper);
             }
         }
@@ -388,6 +420,7 @@ impl ScoreControl for BareMetalDspEngine {
         if index >= BOOT_PATTERN_COUNT {
             return false;
         }
+        self.once = None;
         match mode {
             PatternLaunchMode::Queue => {
                 self.player
@@ -405,6 +438,7 @@ impl ScoreControl for BareMetalDspEngine {
     }
 
     fn launch_chain(&mut self) -> bool {
+        self.once = None;
         if self.chain_len == 0 {
             return false;
         }
@@ -415,7 +449,9 @@ impl ScoreControl for BareMetalDspEngine {
     fn set_chain_entries(&mut self, entries: &[u8]) -> bool {
         if entries.is_empty()
             || entries.len() > MAX_CHAIN_ENTRIES
-            || entries.iter().any(|&id| usize::from(id) >= BOOT_PATTERN_COUNT)
+            || entries
+                .iter()
+                .any(|&id| usize::from(id) >= BOOT_PATTERN_COUNT)
         {
             return false;
         }
@@ -425,6 +461,8 @@ impl ScoreControl for BareMetalDspEngine {
                 return false;
             }
         }
+        self.once = None;
+        self.entries[..entries.len()].copy_from_slice(entries);
         self.chain_len = entries.len();
         self.player.set_chain(chain);
         self.player.launch(LaunchTarget::Chain, BOOT_PATTERN_COUNT);
@@ -437,6 +475,7 @@ impl ScoreControl for BareMetalDspEngine {
 
     fn reset_transport(&mut self) {
         let was_playing = self.player.evaluator.playing;
+        self.once = None;
         self.player.reset_transport(BOOT_PATTERN_COUNT);
         self.player.evaluator.playing = was_playing;
         self.rack.retrigger_gates();
@@ -690,7 +729,10 @@ fn alloc_boot_pattern_bank_in_place() -> Box<[Pattern; BOOT_PATTERN_COUNT]> {
         let base = raw.cast::<MaybeUninit<Pattern>>();
         for idx in 0..BOOT_PATTERN_COUNT {
             let pat = Pattern::init(&mut *base.add(idx));
-            populate_boot_pattern(idx, pat);
+            pat.length = 16;
+            if idx < 4 {
+                populate_boot_pattern(idx, pat);
+            }
         }
         Box::from_raw(raw.cast::<[Pattern; BOOT_PATTERN_COUNT]>())
     }

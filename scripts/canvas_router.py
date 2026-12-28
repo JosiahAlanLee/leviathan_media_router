@@ -74,7 +74,7 @@ def board(status, lanes, machines):
     rows.append({"item": "path"})
     rows.append(readout("meter"))
     row(add("playing", "toggle", "Run"), add("reset", "button", "Restart"),
-        add("fill", "toggle", "Fill"), add("pattern", "choice", "Pattern", options=list(range(4))))
+        add("fill", "toggle", "Fill"), add("pattern", "choice", "Pattern", options=list(range(16))))
     row(slider("bpm", "Tempo  /  BPM", 20, 300, 0.1),
         slider("word", "ByteBus  /  stream 3", 0, 255, 1))
     row(add("target", "choice", "Swap lane", options=list(range(8))),

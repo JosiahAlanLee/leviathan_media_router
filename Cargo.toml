@@ -14,6 +14,7 @@ default = ["snp-qemu"]
 # socketpairs for Control Plane Port 0 + Synth Fabric Port 1) + PCIe MMIO Intel HDA 48 kHz WAV.
 snp-qemu = []
 soak-qemu = ["snp-qemu"]
+l14 = ["snp-qemu"]
 # Post-ExitBootServices bare-metal mode: ReclaimingArenaAllocator, per-BDF MultiPortVtDTableStorage /
 # MultiPortAmdViTableStorage across 1-2 physical 2.5GbE/10GbE NICs + Read-Only HDA BDL/PCM, and GOP HUD.
 hardware = []

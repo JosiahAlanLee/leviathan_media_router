@@ -8,7 +8,7 @@ A bootable Rust instrument that plays a tracker pattern bank and responds to con
 
 ## What plays
 
-Four 16-row patterns are initialized in place on the firmware heap (`0`: 1x four-on-the-floor drive at 124.0 BPM, `1`: 1x swung broken electro, `2`: 0.5x half-time dub sub, `3`: 2x double-time acid rush). On boot, a kick keeps time under an eighth-note ByteBus pulse, syncopated four-operator FM bass and an Otis Twin drone. The test peer sends `0xA5` to the ByteBus voice. The register published by the tracker stays local, so the two endpoints can influence each other without echoing every received word back.
+The first four of sixteen 16-row patterns are populated in place on the firmware heap (`0`: 1x four-on-the-floor drive at 124.0 BPM, `1`: 1x swung broken electro, `2`: 0.5x half-time dub sub, `3`: 2x double-time acid rush). On boot, a kick keeps time under an eighth-note ByteBus pulse, syncopated four-operator FM bass and an Otis Twin drone. The test peer sends `0xA5` to the ByteBus voice. The register published by the tracker stays local, so the two endpoints can influence each other without echoing every received word back.
 
 | Link | Test peer | Firmware | Job |
 | --- | --- | --- | --- |
@@ -21,14 +21,14 @@ Only control state travels over the network. The endpoint sends at most 25 updat
 
 ## Runtime TCP 9480 control commands (control link only)
 
-Use the control link only on a trusted network. TCP commands are unauthenticated and can change the running score and routes. The router serves one client at a time. Read replies as a stream. Each command ends with an `OK`, `ERR` or `LEVIATHAN-EFI` line. Lists can span several packets. Slow readers delay later commands while synthesis continues.
+Use the control link only on a trusted network. TCP commands are unauthenticated and can change the running score, routes, network configuration, codec settings and screen state. The router serves one client at a time. Read replies as a stream. Each command ends with an `OK`, `ERR` or `LEVIATHAN-EFI` line. Lists can span several packets. Slow readers delay later commands while synthesis continues.
 
 Commands are newline-framed (`\n` or `\r\n`, stream-reassembled up to 256 bytes per line, pipelining-safe):
 
 - `STATUS` / `STAT` / `HELP` — Single-line status record (`bpm`, `pat`, `lanes_mask`, `routes`, `xfab`, HDA `AudioTiming`, and `ReclaimingArenaAllocator` `ArenaStats`) or command summary.
 - `ROUTES` / `ROUTE SET <ctrl0|synth1> <src_ip:port> <s_id> <ctrl0|synth1> <dst_ip:port> <d_id> <id|inv|and:MASK|xor:MASK>` / `ROUTE DEL <ctrl0|synth1> <dst_ip:port> <d_id>` / `ROUTE CLEAR` — Inspect, upsert (with fresh egress session entropy), delete, or clear entries in the 8-slot ByteBus Studio forwarding matrix.
 - `BPM <20.0..300.0>` — Phase-continuously update Score `SampleClock` BPM and `SynthRack` tempo-synced echo.
-- `PATTERN [QUEUE] <0..3>` / `PATTERN NOW <0..3>` / `PATTERN CHAIN` / `CHAIN <p0,p1,...>` — Quantized bar-boundary launch, immediate row-0 jump, or 64-entry chain reprogramming.
+- `PATTERN [QUEUE] <0..15>` / `PATTERN NOW <0..15>` / `PATTERN CHAIN` / `CHAIN <p0,p1,...>` — Quantized bar-boundary launch, immediate row-0 jump, or 64-entry chain reprogramming.
 - `PLAY` / `STOP` / `RESET` / `FILL <ON|OFF>` / `RX <ON|OFF>` — Score transport, fill gate condition, and remote `BBL1` synthesis modulation toggle.
 - `LANES` / `MACHINES` / `LANE <0..7> [GET]` — Inspect all 8 lane strips, all 38 `MachineKind` slugs (`0:kick` .. `37:prism`), or a single lane.
 - `LANE <0..7> MACHINE <slug_or_id>` — Hot-swap a lane across all 38 calibrated `SynthRack` engines by slug (`kick`, `fm4`, `acid`, `bbus`, `otis2`, `esq1`, `gendyn`, `prism`, `droid_neural`, ...), PascalCase name, or ID (`0..37`).
@@ -95,6 +95,82 @@ The driver requests 64 frames every 1.33 ms and queues 16 periods, about 21.33 m
 
 The [driver](src/hda.rs) acknowledges codec responses with controller interrupts masked. Reading time for the network loop preserves the elapsed interval used to detect a full DMA ring wrap. Early health replies and non-silent WAV data alone can miss a buffer repeating while synthesis falls behind.
 
+### Standalone EFI tracker
+
+This workstation runs in the **live-qemu** boot-services image. It uses the EFI keyboard, graphics output and the boot volume. The separate post-ExitBootServices hardware build has no workstation UI. Install the SDL and PulseAudio QEMU modules for interactive playback (PipeWire-Pulse works as the server). Start with the volume down. The demo starts at boot.
+
+```sh
+bash scripts/build_uefi.sh live-qemu
+bash scripts/workstation.sh
+```
+
+The launcher boots without networking and creates a persistent `workstation.img` in `$XDG_DATA_HOME/leviathan-efi` (default `~/.local/share/leviathan-efi`). Rebuilding leaves that disk and its installed firmware alone. Pass an existing raw image as the first argument to open another disk. Close the guest before copying or editing its disk externally.
+
+**First song.** Press F3, then F12 twice for an empty grid. Enter Z, X, C and B. Press F5 to loop it. Use F3 to return to the shell and type `BPM 100` or `LANE 0 MACHINE fm4`. Return to the grid with F3. Every change is live.
+
+| Tracker keys | Action |
+| --- | --- |
+| Arrows, Home, End, Page Up/Down | Move between lanes and rows, jump to the top or bottom, change pattern |
+| Z S X D C V G B H N J M and Q 2 W 3 E R 5 T 6 Y 7 U | Two chromatic octaves from C4 |
+| Comma / slash, 0, period | Lower / raise octave, cycle advance through 1/2/4/8/0, skip ahead |
+| Delete / Backspace | Clear cell / clear and advance |
+| Tab, minus / equals | Select and decrease / increase velocity, gate, chance, sound lock, swing, playback rate or lane level |
+| [ and ], 9 | Select a named sound parameter, clear that lock on this step. Gold asterisks mark locked notes. Velocities display in hex. |
+| Space, F5, F6, F7 | Pause/resume, loop pattern, follow and play order once, mute lane |
+| F9 / F10 | Copy / paste all eight lanes with pattern timing and ByteBus automation |
+| F11 | Edit the order. Delete clears, Backspace trims, 0–F append up to 64 entries. Enter accepts a nonempty order and Escape cancels. The shell uses decimal IDs. |
+| F8 twice / F12 twice | Clear this pattern / all patterns and order. Both retain the mixer. |
+| F2 / F4 twice | Save score / load latest valid score, stopped |
+| P / Escape during recording | Play the order into a stereo WAV / cancel the take |
+| F3 | Switch to the shell and FAT browser. Tab changes pane. |
+
+Each volume holds one tracker project. The grid's F2 alternates between `SCOREA.LVT` and `SCOREB.LVT` and checks readback. F4 checks the version, CRC and contents, then recovers the newest valid generation. LVT1 stores sixteen 16-row patterns, the order, tempo, fill, ByteBus words, mixer, lane patches and all eight per-step sound locks. Gate, swing and lock values use whole percentages. Shell F2 still saves `LIVE.CFG`, a control snapshot for the router and mixer. Use tracker F2 to preserve music. Only use trusted boot media. Loaded config scripts can issue instrument commands including routing changes.
+
+**Recording.** P captures the synth before HDA, in 64-frame blocks at 48 kHz, 16-bit stereo. It reserves 24 MiB for a take including four seconds of tails. Keep the order under 127 seconds. Longer takes abort without writing. After the tail the firmware pauses control processing to write the next free `TAKE00.WAV` through `TAKE99.WAV`. Wait for confirmation before closing the window. Live monitoring can still underrun. Use mtools on the stopped image to extract a take.
+
+```sh
+mcopy -i "$HOME/.local/share/leviathan-efi/workstation.img@@1048576" ::TAKE00.WAV .
+```
+
+
+### Offline USB tracker for Intel laptops
+
+Run `bash scripts/build_uefi.sh l14` and extract `target/uefi/leviathan-l14-usb.zip` to the root of a dedicated writable FAT32 boot volume. Keep `RNET.TAG` beside `EFI`. Optionally copy a tracker project to `SCOREA.LVT`. Use the one-time UEFI boot menu (Esc then F9 on the HP, F12 on the ThinkPad). This build is unsigned.
+
+The offline app keeps UEFI services active, uses the firmware console for keyboard and a single display, and skips network startup. Audio is experimental on the HP 15-f033wm (Intel 8086:0f04) and ThinkPad L14 Gen 3 (Intel 51c8/51ca). The KVM test uses 2668. Check the numbered LEV logs on USB for the controller, codec and output pin readbacks. On shutdown, HDA stop records the DMA cursor, status and highest absolute 16-bit monitor sample rendered for the ring. A nonzero peak alone cannot confirm speaker output. Create `SILENT.TXT` in the root to skip probing. Silent editing uses approximate timing. Mouse and external display management are outside this build.
+
+#### HP headphone trial
+
+See the [physical HP test results](docs/hp-usb-test.md) for the tested binary, codec readbacks and remaining audio limitations.
+
+The HP 15-f033wm test build uses `bash scripts/build_uefi.sh l14-sse2` and `target/uefi/leviathan-l14-sse2-usb.zip`. It requires Python 3, rust-src and a Rust toolchain supporting unstable target specs and build-std. The test here used Rust 1.100 with `RUSTC_BOOTSTRAP=1` for the build command. The script derives a native SSE2 target from the compiler's own UEFI target and rebuilds core and alloc for the same ABI. The stock l14 target remains available.
+
+On the HP with Realtek 10ec:0282 and subsystem 103c:21dd, the jack starts muted at 0%. Leave headphones disconnected during diagnosis. Use a separate recorder or line meter with monitoring off. The [Linux ALC282 initialization](https://github.com/torvalds/linux/blob/v6.12/sound/pci/hda/patch_realtek.c#L3255-L3289) documents the amplifier timing. On Bay Trail 8086:0f04 the driver checks DMA coherency before starting the stream ([Linux HDA reference](https://github.com/torvalds/linux/blob/v6.12/sound/pci/hda/hda_intel.c#L391-L406)). The laptop DMA buffer spans 32 blocks (42.7 ms).
+
+Apostrophe raises monitor level by two percentage points and semicolon lowers it. With playback stopped and gain above zero, tap K for DAC 02 through mixer 0c or L for DAC 03 through mixer 0d. The selected route feeds jack 21 during playback. Each 400 ms, 200 Hz check has a 50 ms fade at either end and stays out of recordings. Space cancels an active check. Leave a second between checks. The tracker mutes both headphone channels and disables the output pin after a check, on pause or at zero gain. The speaker signal stays off. Backslash stops DMA and requests hardware mute until reboot. An overrun during sound or a stalled stream also cuts monitoring. A firmware freeze can delay these checks.
+
+The numbered USB log records initial jack sense (bit 31), the last user gain before cutout, verified gate changes and the stop mute readback. The monitor peaks are software values. KVM uses a different codec and cannot validate analog jack output.
+
+The newest valid project opens stopped. F6 plays, semicolon and apostrophe change monitor level, F2 saves. To shut down from the tracker, wait for any take to finish, then use F3 and press F10 twice in the shell.
+
+### Laptop and stage profiles
+
+Use `NET` in the shell to see the configured addresses. With no adapter, the display reports zero ports and you can still prepare a profile. With one adapter, both peers use `ctrl0`. A second adapter adds `synth1`. This example assumes a private, isolated two-port rig.
+
+```text
+NET ctrl0 10.42.0.2/24 GW NONE PEER 10.42.0.1:9488
+NET synth1 10.43.0.2/24 GW NONE PEER 10.43.0.1:9489
+BLANK TIMEOUT 180
+SAVE /STAGE.CFG
+```
+
+Use `LOAD /STAGE.CFG` to recall the setup. Save to `/AUTORUN.CFG` to apply it at startup on the live workstation. A profile includes the active mixer, tempo, pattern, transport, routes, blank timeout and explicit codec overrides. Keep a separate tracker save for the song. Scripts apply line by line. Check the error count and `NET` after loading, particularly when changing machines. Routes contain explicit addresses. Review `ROUTES` when moving peers to another subnet.
+
+- `NET_CFG`, `NET` and `IFCONFIG` share the same grammar. Use `NET RESET` to restore network defaults. Use `SYNTH_PEER ip:port` on a shared link to set a distinct synthesis endpoint.
+- Send a remote control address change as the last command on that TCP connection. The guest drains its reply on the old address before rebinding and announcing the new IP. Reconnect on port 9480 at the new address. The KVM `--canvas-test` checks the change, ARP announcement, new connection and subsequent controls. Interactive Canvas does not automatically follow an address change.
+- `CODEC PINS` lists discovered outputs. `HDA_DUMP` prints the topology. `CODEC SAVE /HDA.TXT` writes a report locally. `HDA_PIN_MUX <nid> GET` inspects one output. Overrides support `MUX`, `CTL`, `EAPD` and `AMP`. The guest queues changes to discovered pins only and rejects remote `FORCE`. A queue acknowledgment cannot confirm sound at a physical jack. Check pin assignments before reusing any hardware profile.
+- Shell F12 or `BLANK ON` blacks out the framebuffer while playback continues. The first key wakes the screen and cancels pending confirmations. Use `BLANK TIMEOUT OFF` to disable idle blanking. **Tracker F12 twice clears the song bank.** Use F3 to leave the tracker before blanking manually.
+
 ### Play the guest with Symbios Canvas
 
 ![Canvas with all eight mixer lanes](docs/canvas.png)
@@ -121,7 +197,7 @@ The test drives the rendered board with simulated clicks, a drag and state chang
 
 - [Firmware entry points](src/main.rs) run the QEMU and hardware loops.
 - [Router](src/router.rs) connects the network stack to the shared endpoint and services TCP 9480 control commands. Eight optional relay slots support identity, inversion, AND and XOR.
-- [DSP engine](src/dsp_engine.rs) owns the 4-pattern bank, 38-machine `SynthRack` mixer control, synthesis and callback timing.
+- [DSP engine](src/dsp_engine.rs) owns the 16-pattern bank, 38-machine `SynthRack` mixer control, synthesis and callback timing.
 - DMA mappings in Arr-net’s `rnet-efi` and [floating-point setup](src/fpu.rs) support the experimental hardware path.
 
 The hardware profile leaves boot services and attempts direct control of up to two network adapters and one HDA device. It has only been compiled. Device compatibility, DMA isolation and audio performance remain unverified. To compile it locally without writing any physical media, run `bash scripts/build_uefi.sh hardware`.

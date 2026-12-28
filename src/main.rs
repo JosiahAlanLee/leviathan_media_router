@@ -20,6 +20,8 @@
 //!    `BDL`/PCM (`0x1100_0000`), per-port `0xDEAD_0000` negative controls, and
 //!    live UEFI GOP HUD telemetry.
 
+extern crate alloc;
+
 #[cfg(all(target_os = "uefi", not(target_arch = "x86_64")))]
 compile_error!("leviathan-efi targets x86_64 UEFI.");
 
@@ -29,6 +31,9 @@ compile_error!("leviathan-efi targets x86_64 UEFI.");
     not(feature = "hardware")
 ))]
 pub mod snp_qemu_boot {
+    #[cfg(feature = "l14")]
+    mod laptop;
+    const LAPTOP: bool = cfg!(feature = "l14");
     use core::ffi::c_void;
     use core::fmt::{self, Write};
     use core::net::{Ipv4Addr as CoreIpv4, SocketAddrV4};
@@ -37,20 +42,27 @@ pub mod snp_qemu_boot {
     use core::ptr::{self, null, null_mut};
     use core::slice;
 
+    use leviathan_efi::console::{poll_con_in_key, WorkstationConsole, DEFAULT_DIRTY_CELL_BUDGET};
     use leviathan_efi::dsp_engine::BareMetalDspEngine;
+    use leviathan_efi::fat_fs::{
+        EfiFileProtocol, EfiSimpleFileSystemProtocol, FatDirEntry, FatVolume, MemFatVolume,
+        UefiFatVolume, MAX_DIR_ENTRIES,
+    };
     use leviathan_efi::hda::{
-        HdaController, HdaDmaLayout, HDA_DMA_PAGES, PCI_CLASS_MULTIMEDIA, PCI_SUBCLASS_HDA,
+        classify_hda_pci_role, FmtPciBdf, HdaController, HdaDmaLayout, HdaPciCandidate,
+        HdaPciScanReport, HDA_DMA_PAGES,
     };
     use leviathan_efi::router::{
-        DualFabricRouter, FabricId, RouteOp, RouterConfig, StudioRoute, SynthFabricConfig,
-        DEFAULT_BYTEBUS_PORT, DEFAULT_RELAY_PORT,
+        DualFabricRouter, FabricId, FabricNetConfig, RouteOp, RouterConfig, StudioRoute,
+        SynthFabricConfig, DEFAULT_BYTEBUS_PORT, DEFAULT_RELAY_PORT,
     };
+    use rnet_efi::acpi::PciBdf;
     use rnet_efi::alloc_arena::ReclaimingArenaAllocator;
     use rnet_efi::dma::PAGE_SIZE;
     use rnet_efi::serial::Com1Serial;
     use rnet_efi::uefi_ffi::{
-        EfiGuid, EfiHandle, EfiStatus, EfiSystemTable, EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
-        EFI_SUCCESS,
+        discover_gop_framebuffer, EfiGuid, EfiHandle, EfiStatus, EfiSystemTable,
+        EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, EFI_SUCCESS,
     };
     use rnet_eth::{
         EthInterface, InterfaceConfig, Ipv4Addr as EthIpv4, MacAddr, RxOutcome, TxOutcome,
@@ -103,31 +115,33 @@ pub mod snp_qemu_boot {
         device_handle: EfiHandle,
     }
 
-    #[repr(C)]
-    struct EfiSimpleFs {
-        revision: u64,
-        open_volume: unsafe extern "win64" fn(*mut Self, *mut *mut EfiFile) -> EfiStatus,
-    }
-
-    #[repr(C)]
-    struct EfiFile {
-        revision: u64,
-        open:
-            unsafe extern "win64" fn(*mut Self, *mut *mut Self, *const u16, u64, u64) -> EfiStatus,
-        close: unsafe extern "win64" fn(*mut Self) -> EfiStatus,
-        delete: usize,
-        read: unsafe extern "win64" fn(*mut Self, *mut usize, *mut u8) -> EfiStatus,
-        write: unsafe extern "win64" fn(*mut Self, *mut usize, *const u8) -> EfiStatus,
-        info: [usize; 4],
-        flush: unsafe extern "win64" fn(*mut Self) -> EfiStatus,
-    }
+    const PCI_CLASS_NETWORK: u8 = 0x02;
 
     #[repr(C)]
     struct EfiPciIo {
         pre: [usize; 6],
         pci_read: unsafe extern "win64" fn(*mut Self, u32, u32, usize, *mut u32) -> EfiStatus,
         pci_write: unsafe extern "win64" fn(*mut Self, u32, u32, usize, *const u32) -> EfiStatus,
-        rest: [usize; 6],
+        copy_mem: usize,
+        map: unsafe extern "win64" fn(
+            *mut Self,
+            u32,
+            *mut c_void,
+            *mut usize,
+            *mut u64,
+            *mut *mut c_void,
+        ) -> EfiStatus,
+        unmap: usize,
+        allocate_buffer: unsafe extern "win64" fn(
+            *mut Self,
+            u32,
+            u32,
+            usize,
+            *mut *mut c_void,
+            u64,
+        ) -> EfiStatus,
+        free_buffer: usize,
+        flush: usize,
         get_location: unsafe extern "win64" fn(
             *mut Self,
             *mut usize,
@@ -135,6 +149,7 @@ pub mod snp_qemu_boot {
             *mut usize,
             *mut usize,
         ) -> EfiStatus,
+        attributes: unsafe extern "win64" fn(*mut Self, u32, u64, *mut u64) -> EfiStatus,
     }
 
     #[repr(C)]
@@ -190,7 +205,7 @@ pub mod snp_qemu_boot {
     }
 
     struct Sink {
-        usb_file: *mut EfiFile,
+        usb_file: *mut EfiFileProtocol,
     }
 
     impl Sink {
@@ -200,8 +215,10 @@ pub mod snp_qemu_boot {
                 len: 0,
             };
             let _ = write!(line, "{}\r\n", args);
-            let mut com1 = Com1Serial;
-            let _ = com1.write_str(core::str::from_utf8(&line.buf[..line.len]).unwrap_or(""));
+            if !LAPTOP {
+                let mut com1 = Com1Serial;
+                let _ = com1.write_str(core::str::from_utf8(&line.buf[..line.len]).unwrap_or(""));
+            }
             if !self.usb_file.is_null() {
                 let mut n = line.len;
                 // SAFETY: `usb_file` is an open EFI_FILE_PROTOCOL handle while BootServices is active.
@@ -243,22 +260,50 @@ pub mod snp_qemu_boot {
         image_handle: EfiHandle,
         system_table: *mut EfiSystemTable,
     ) -> EfiStatus {
-        Com1Serial::init();
+        if !LAPTOP {
+            Com1Serial::init();
+        }
         #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
         unsafe {
             leviathan_efi::fpu::init_bare_metal_fpu_ring0();
         }
 
-        let bs = unsafe { &*(*system_table).boot_services };
+        let bs_ptr = unsafe { (*system_table).boot_services };
+        let bs = unsafe { &*bs_ptr };
+        let con_in = unsafe { (*system_table).con_in };
         let rt = unsafe { (*system_table).runtime_services as *mut EfiRuntimeServices };
         let _ = unsafe { (bs.set_watchdog_timer)(0, 0, 0, null()) };
 
-        let (usb_file, continuous_soak) = unsafe { try_open_usb_log(bs, image_handle) };
+        let (usb_file, continuous_soak, mut uefi_vol_opt) =
+            unsafe { try_open_usb_log(bs, image_handle) };
         let mut sink = Sink { usb_file };
-        sink.log(format_args!(
-            "[LEV-EFI] BEGIN Leviathan UEFI Media Router v0.2 (ReclaimingHeap + Dual-SNP + Intel HDA 48kHz)"
+        if LAPTOP {
+            sink.log(format_args!(
+                "[LEV-EFI] BEGIN Leviathan offline USB tracker v0.2 (Intel HDA incl. 0f04)"
+            ));
+        } else {
+            sink.log(format_args!(
+            "[LEV-EFI] BEGIN Leviathan UEFI Media Router v0.2 (ReclaimingHeap + Dual-SNP + Intel HDA 48kHz + GOP Console)"
         ));
+        }
 
+        if LAPTOP && (usb_file.is_null() || !continuous_soak || uefi_vol_opt.is_none()) {
+            unsafe {
+                let out = (*system_table).con_out;
+                if !out.is_null() {
+                    let mut msg = [0u16; 100];
+                    for (v, b) in msg
+                        .iter_mut()
+                        .zip(b"Leviathan needs writable FAT32 with RNET.TAG beside EFI.\r\n")
+                    {
+                        *v = *b as u16;
+                    }
+                    ((*out).output_string)(out, msg.as_ptr());
+                    (bs.stall)(5_000_000);
+                }
+            }
+            return EFI_ERROR | 7;
+        }
         let mut heap_phys = 0u64;
         let mut hda_dma_phys = 0u64;
         let mut snp_tx_pages = 0u64;
@@ -288,12 +333,35 @@ pub mod snp_qemu_boot {
             QEMU_HEAP.init(heap_phys as usize, HEAP_PAGES * PAGE_SIZE);
         }
 
-        let (hda_bar0, virtio_handles, virtio_count) =
-            match unsafe { discover_qemu_pci_devices(bs, &mut sink) } {
+        #[cfg(feature = "l14")]
+        let gop_fb = unsafe {
+            laptop::boot_display(system_table).or_else(|| discover_gop_framebuffer(bs_ptr))
+        };
+        #[cfg(not(feature = "l14"))]
+        let gop_fb = unsafe { discover_gop_framebuffer(bs_ptr) };
+        if let Some(fb) = gop_fb {
+            sink.log(format_args!(
+                "[LEV-EFI] GOP READY {}x{} stride={} fmt={:?}",
+                fb.width, fb.height, fb.stride_pixels, fb.format
+            ));
+        }
+
+        #[cfg(feature = "l14")]
+        if LAPTOP {
+            if let (Some(fb), Some(vol)) = (gop_fb, uefi_vol_opt.as_mut()) {
+                unsafe { laptop::run(system_table, &mut sink, fb, vol) }
+            } else {
+                sink.log(format_args!("USB missing linear GOP or boot filesystem"));
+                return EFI_ERROR | 3;
+            }
+        }
+        let require_nic = !continuous_soak;
+        let (hda_bar0, hda_pci_scan, virtio_handles, virtio_count, _) =
+            match unsafe { discover_qemu_pci_devices(bs, &mut sink, require_nic) } {
                 Some(t) => t,
                 None => {
                     sink.log(format_args!(
-                        "[LEV-EFI] FAIL missing virtio-net-pci or intel-hda 0403"
+                        "[LEV-EFI] FAIL missing required PCI network or intel-hda 0403"
                     ));
                     return 3;
                 }
@@ -314,10 +382,12 @@ pub mod snp_qemu_boot {
                 return 5;
             }
         };
+        hda.set_pci_scan_report(hda_pci_scan);
         sink.log(format_args!(
-            "[LEV-EFI] HDA READY bar0={:#x} cad={} dacs={} pins={} rate=48000 quantum=64",
+            "[LEV-EFI] HDA READY bar0={:#x} cad={} id={:#010x} dacs={} pins={} rate=48000 quantum=64",
             hda_bar0,
             hda.codec_cad(),
+            hda.topology().active_vendor_device_id,
             hda.dac_count(),
             hda.pin_count()
         ));
@@ -332,13 +402,11 @@ pub mod snp_qemu_boot {
                 &mut snp_ports,
             )
         };
-        let ctrl_port = match snp_ports[0] {
-            Some(p) => p,
-            None => {
-                sink.log(format_args!("[LEV-EFI] FAIL SNP Port 0 open"));
-                return 6;
-            }
-        };
+        let ctrl_port_opt = snp_ports[0];
+        if ctrl_port_opt.is_none() && !continuous_soak {
+            sink.log(format_args!("[LEV-EFI] FAIL SNP Port 0 open"));
+            return 6;
+        }
         let synth_port_opt = if opened_count >= 2 {
             snp_ports[1]
         } else {
@@ -390,6 +458,8 @@ pub mod snp_qemu_boot {
             Some(r) => r,
             None => return 7,
         };
+        router.set_offline(opened_count == 0);
+        router.set_hda_topology(*hda.topology());
 
         // When Port 1 is present, install a cross-fabric Studio route:
         // Port 0 (`192.168.77.1:9488`, stream 2) --Invert--> Port 1 (`192.168.78.1:9489`, stream 102)!
@@ -408,16 +478,19 @@ pub mod snp_qemu_boot {
             }
         }
 
-        let mut ctrl_eth = match EthInterface::<8>::new(InterfaceConfig {
-            local_mac: MacAddr(ctrl_port.mac),
-            local_ip: EthIpv4(CTRL_VM_IP),
-            netmask: EthIpv4([255, 255, 255, 0]),
-            gateway: None,
-            rx_policy: Default::default(),
-            arp: Default::default(),
-        }) {
-            Ok(e) => e,
-            Err(_) => return 8,
+        let mut ctrl_eth_opt = match ctrl_port_opt {
+            Some(cp) => match EthInterface::<8>::new(InterfaceConfig {
+                local_mac: MacAddr(cp.mac),
+                local_ip: EthIpv4(CTRL_VM_IP),
+                netmask: EthIpv4([255, 255, 255, 0]),
+                gateway: None,
+                rx_policy: Default::default(),
+                arp: Default::default(),
+            }) {
+                Ok(e) => Some(e),
+                Err(_) => return 8,
+            },
+            None => None,
         };
 
         let mut synth_eth_opt = match synth_port_opt {
@@ -433,9 +506,71 @@ pub mod snp_qemu_boot {
             None => None,
         };
 
+        let mut fallback_mem_vol = MemFatVolume::new_with_boot_layout(if continuous_soak {
+            b"LEVIATHAN-LIVE-1"
+        } else {
+            b"ARRNET-DIAG-1"
+        });
+        let fat_vol: &mut dyn FatVolume = match uefi_vol_opt.as_mut() {
+            Some(v) => v,
+            None => &mut fallback_mem_vol,
+        };
+
+        let mut console = WorkstationConsole::new(gop_fb);
+        let mut tracker = leviathan_efi::console::tracker::Editor::default();
+        console.reload_browser(fat_vol);
+
+        if continuous_soak {
+            let mut root_entries = [FatDirEntry::empty(); MAX_DIR_ENTRIES];
+            if let Ok(n) = fat_vol.list_dir("/", &mut root_entries) {
+                if root_entries[..n]
+                    .iter()
+                    .any(|e| !e.is_dir && e.name().eq_ignore_ascii_case("AUTORUN.CFG"))
+                {
+                    let init_word = dsp.local_word();
+                    let init_timing = dsp.audio_timing(hda.xruns());
+                    let ok = console.execute_shell_line(
+                        "LOAD /AUTORUN.CFG",
+                        &mut router,
+                        &mut dsp,
+                        fat_vol,
+                        init_word,
+                        init_timing,
+                        QEMU_HEAP.stats(),
+                        0,
+                    );
+                    sink.log(format_args!("[LEV-EFI] AUTORUN /AUTORUN.CFG ok={}", ok));
+                }
+            }
+        }
+
+        let mut garp_buf = [0u8; 1514];
+        if let Some((c_net, s_net)) = router.take_pending_l2_reconfig() {
+            unsafe {
+                apply_snp_l2_reconfig(
+                    bs,
+                    ctrl_port_opt,
+                    &mut ctrl_eth_opt,
+                    c_net,
+                    synth_port_opt,
+                    &mut synth_eth_opt,
+                    s_net,
+                    &mut garp_buf,
+                );
+            }
+            sink.log(format_args!(
+                "[LEV-EFI] NET_CFG L2 APPLIED ctrl0={}/{} peer={} synth1={:?}",
+                c_net.local_ip,
+                c_net.prefix_len(),
+                c_net.peer,
+                s_net.map(|s| s.local_ip),
+            ));
+        }
+
         sink.log(format_args!(
-            "[LEV-EFI] NET READY ports={} ctrl=192.168.77.2:{} synth_port1={} session={}",
-            router.active_port_count(),
+            "[LEV-EFI] NET READY ports={} ctrl={}:{} synth_port1={} session={}",
+            opened_count,
+            router.control_net().local_ip,
             DEFAULT_BYTEBUS_PORT,
             synth_port_opt.is_some(),
             router.endpoint().session()
@@ -444,6 +579,7 @@ pub mod snp_qemu_boot {
         let mut rx_frame = [0u8; 2048];
         let mut tx_frame = [0u8; 1514];
         let mut logged_rx_word = false;
+        let mut last_ui_refresh_us = 0u64;
 
         loop {
             let now_us = hda.poll_clock_us();
@@ -456,6 +592,7 @@ pub mod snp_qemu_boot {
                 8,
                 |pcm_block| {
                     dsp.render_quantum(remote_word, pcm_block, None);
+                    tracker.capture(pcm_block, dsp.playing());
                 },
                 |dur_us| {
                     if dur_n < dur_ring.len() {
@@ -468,19 +605,22 @@ pub mod snp_qemu_boot {
                 dsp.record_quantum_duration_us(d);
             }
 
-            // Poll Control Port 0 RX
-            unsafe {
-                poll_snp_port(
-                    ctrl_port,
-                    bs,
-                    &mut ctrl_eth,
-                    &mut router,
-                    FabricId::ControlPort0,
-                    now_us,
-                    now_ms,
-                    &mut rx_frame,
-                    &mut tx_frame,
-                );
+            tracker.finish_take(fat_vol);
+            // Poll Control Port 0 RX (if present)
+            if let (Some(cp), Some(c_eth)) = (ctrl_port_opt, ctrl_eth_opt.as_mut()) {
+                unsafe {
+                    poll_snp_port(
+                        cp,
+                        bs,
+                        c_eth,
+                        &mut router,
+                        FabricId::ControlPort0,
+                        now_us,
+                        now_ms,
+                        &mut rx_frame,
+                        &mut tx_frame,
+                    );
+                }
             }
 
             // Poll Synth Port 1 RX (if present)
@@ -514,22 +654,19 @@ pub mod snp_qemu_boot {
                 heap_stats,
                 now_us,
                 |ipv4_pkt| {
-                    if let Ok(TxOutcome::FrameReady(len)) =
-                        ctrl_eth.tx_ipv4(ipv4_pkt, now_ms, &mut tx_ctrl)
-                    {
-                        let _ = unsafe {
-                            snp_transmit(
-                                ctrl_port.proto,
-                                bs,
-                                ctrl_port.tx_page_phys,
-                                &tx_ctrl[..len],
-                            )
-                        };
+                    if let (Some(cp), Some(c_eth)) = (ctrl_port_opt, ctrl_eth_opt.as_mut()) {
+                        if let Ok(TxOutcome::FrameReady(len) | TxOutcome::ArpRequestSent(len)) =
+                            c_eth.tx_ipv4(ipv4_pkt, now_ms, &mut tx_ctrl)
+                        {
+                            let _ = unsafe {
+                                snp_transmit(cp.proto, bs, cp.tx_page_phys, &tx_ctrl[..len])
+                            };
+                        }
                     }
                 },
                 |ipv4_pkt| {
                     if let (Some(sp), Some(s_eth)) = (synth_port_opt, synth_eth_opt.as_mut()) {
-                        if let Ok(TxOutcome::FrameReady(len)) =
+                        if let Ok(TxOutcome::FrameReady(len) | TxOutcome::ArpRequestSent(len)) =
                             s_eth.tx_ipv4(ipv4_pkt, now_ms, &mut tx_synth)
                         {
                             let _ = unsafe {
@@ -539,6 +676,74 @@ pub mod snp_qemu_boot {
                     }
                 },
             );
+
+            // Non-blocking SimpleTextInput keyboard poll + bounded 128-cell GOP flush
+            for _ in 0..4 {
+                match unsafe { poll_con_in_key(con_in) } {
+                    Some(_) if console.key_activity(&mut router, now_us) => {
+                        tracker.cancel_confirmation()
+                    }
+                    Some(key) if tracker.input(key, &mut dsp, fat_vol, &mut console) => {}
+                    Some(key) => console.handle_key(
+                        key,
+                        &mut router,
+                        &mut dsp,
+                        fat_vol,
+                        local_word,
+                        timing,
+                        heap_stats,
+                        now_us,
+                    ),
+                    None => break,
+                }
+            }
+            if let Some((c_net, s_net)) = router.take_pending_l2_reconfig() {
+                unsafe {
+                    apply_snp_l2_reconfig(
+                        bs,
+                        ctrl_port_opt,
+                        &mut ctrl_eth_opt,
+                        c_net,
+                        synth_port_opt,
+                        &mut synth_eth_opt,
+                        s_net,
+                        &mut tx_frame,
+                    );
+                }
+            }
+            if let Some(ov) = router.pop_pending_hda_override() {
+                let _ = unsafe {
+                    hda.apply_pin_override(ov, |us| {
+                        let _ = (bs.stall)(us as usize);
+                    })
+                };
+                if !router.has_pending_hda_overrides() {
+                    router.set_hda_topology(*hda.topology());
+                }
+            }
+            let _ = console.poll_idle_blank(&mut router, now_us);
+            if gop_fb.is_some() {
+                if !console.is_screen_blanked()
+                    && (console.is_ui_dirty()
+                        || now_us.saturating_sub(last_ui_refresh_us) >= 100_000)
+                {
+                    if tracker.visible() {
+                        tracker.draw(&mut console, &dsp, timing);
+                    } else {
+                        console.refresh_shadow_grid(
+                            &router,
+                            &dsp,
+                            opened_count,
+                            local_word,
+                            timing,
+                            heap_stats,
+                            now_us,
+                        );
+                    }
+                    last_ui_refresh_us = now_us;
+                }
+                let _ = console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET);
+            }
 
             if !logged_rx_word {
                 if let Some(w) = router.synthesis_remote_word(now_us) {
@@ -646,15 +851,32 @@ pub mod snp_qemu_boot {
             if st == 0 {
                 if let Some(raw) = rx_frame.get(..sz) {
                     match eth.rx_frame(raw, now_ms, tx_frame) {
-                        Ok(RxOutcome::ArpHandled { tx_reply_len, .. }) if tx_reply_len > 0 => {
-                            let _ = unsafe {
-                                snp_transmit(
-                                    port.proto,
-                                    bs,
-                                    port.tx_page_phys,
-                                    &tx_frame[..tx_reply_len],
-                                )
-                            };
+                        Ok(RxOutcome::ArpHandled {
+                            tx_reply_len,
+                            flushed_ipv4_ready,
+                        }) => {
+                            if tx_reply_len > 0 {
+                                let _ = unsafe {
+                                    snp_transmit(
+                                        port.proto,
+                                        bs,
+                                        port.tx_page_phys,
+                                        &tx_frame[..tx_reply_len],
+                                    )
+                                };
+                            }
+                            if flushed_ipv4_ready {
+                                if let Ok(Some(flen)) = eth.poll_tx(now_ms, tx_frame) {
+                                    let _ = unsafe {
+                                        snp_transmit(
+                                            port.proto,
+                                            bs,
+                                            port.tx_page_phys,
+                                            &tx_frame[..flen],
+                                        )
+                                    };
+                                }
+                            }
                         }
                         Ok(RxOutcome::Ipv4Packet { payload, .. }) => {
                             router.receive_ipv4(fabric, now_us, payload);
@@ -664,6 +886,51 @@ pub mod snp_qemu_boot {
                 }
             } else {
                 break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn apply_snp_l2_reconfig(
+        bs: &rnet_efi::uefi_ffi::EfiBootServices,
+        ctrl_port_opt: Option<OpenSnpPort>,
+        ctrl_eth_opt: &mut Option<EthInterface<8>>,
+        ctrl_net: FabricNetConfig,
+        synth_port_opt: Option<OpenSnpPort>,
+        synth_eth_opt: &mut Option<EthInterface<8>>,
+        synth_net_opt: Option<FabricNetConfig>,
+        garp_frame: &mut [u8; 1514],
+    ) {
+        if let Some(cp) = ctrl_port_opt {
+            if let Ok(mut new_eth) = EthInterface::<8>::new(InterfaceConfig {
+                local_mac: MacAddr(cp.mac),
+                local_ip: EthIpv4(ctrl_net.local_ip.octets()),
+                netmask: EthIpv4(ctrl_net.netmask.octets()),
+                gateway: ctrl_net.gateway.map(|g| EthIpv4(g.octets())),
+                rx_policy: Default::default(),
+                arp: Default::default(),
+            }) {
+                if let Ok(len) = new_eth.encode_gratuitous_arp(garp_frame) {
+                    let _ =
+                        unsafe { snp_transmit(cp.proto, bs, cp.tx_page_phys, &garp_frame[..len]) };
+                }
+                *ctrl_eth_opt = Some(new_eth);
+            }
+        }
+        if let (Some(sp), Some(sn)) = (synth_port_opt, synth_net_opt) {
+            if let Ok(mut new_s_eth) = EthInterface::<8>::new(InterfaceConfig {
+                local_mac: MacAddr(sp.mac),
+                local_ip: EthIpv4(sn.local_ip.octets()),
+                netmask: EthIpv4(sn.netmask.octets()),
+                gateway: sn.gateway.map(|g| EthIpv4(g.octets())),
+                rx_policy: Default::default(),
+                arp: Default::default(),
+            }) {
+                if let Ok(len) = new_s_eth.encode_gratuitous_arp(garp_frame) {
+                    let _ =
+                        unsafe { snp_transmit(sp.proto, bs, sp.tx_page_phys, &garp_frame[..len]) };
+                }
+                *synth_eth_opt = Some(new_s_eth);
             }
         }
     }
@@ -702,7 +969,8 @@ pub mod snp_qemu_boot {
     unsafe fn discover_qemu_pci_devices(
         bs: &rnet_efi::uefi_ffi::EfiBootServices,
         sink: &mut Sink,
-    ) -> Option<(u64, [EfiHandle; 2], usize)> {
+        require_nic: bool,
+    ) -> Option<(u64, HdaPciScanReport, [EfiHandle; 2], usize, *mut EfiPciIo)> {
         let locate_buf_fn: unsafe extern "win64" fn(
             u32,
             *const EfiGuid,
@@ -733,9 +1001,14 @@ pub mod snp_qemu_boot {
             return None;
         }
         let handles = unsafe { slice::from_raw_parts(list, count.min(4096)) };
-        let mut hda_bar0 = None;
-        let mut virtio_nics = [null_mut(); 2];
+        let mut hda_scan = HdaPciScanReport::empty();
+        // `(prio, pci_io_ptr, bdf, id_dw, sub_cls, bar0_phys)` — picks analog Intel PCH / AMD FCH
+        // `0403` controllers ahead of GPU HDMI/DP `0403` functions (`1002`/`10de`) and `0401` SST.
+        let mut best_hda: Option<(u8, *mut EfiPciIo, PciBdf, u32, u8, u64)> = None;
+        let mut preferred_nics = [null_mut(); 2];
         let mut nic_n = 0usize;
+        let mut fallback_pci_nics = [null_mut(); 4];
+        let mut fallback_n = 0usize;
 
         for &h in handles {
             let mut proto = null_mut();
@@ -752,40 +1025,112 @@ pub mod snp_qemu_boot {
             {
                 continue;
             }
-            if matches!(id_dw, 0x1000_1af4 | 0x1041_1af4) && nic_n < virtio_nics.len() {
-                let _ = unsafe { connect_fn(h, null_mut(), null_mut(), 0) };
-                virtio_nics[nic_n] = h;
-                nic_n += 1;
-            }
+            let vendor_id = (id_dw & 0xffff) as u16;
+            let device_id = (id_dw >> 16) as u16;
             let base_cls = (class_dw >> 24) as u8;
             let sub_cls = ((class_dw >> 16) & 0xff) as u8;
-            if base_cls == PCI_CLASS_MULTIMEDIA && sub_cls == PCI_SUBCLASS_HDA && hda_bar0.is_none()
+            if !LAPTOP && matches!(id_dw, 0x1000_1af4 | 0x1041_1af4) && nic_n < preferred_nics.len()
             {
+                let _ = unsafe { connect_fn(h, null_mut(), null_mut(), 0) };
+                preferred_nics[nic_n] = h;
+                nic_n += 1;
+            } else if !LAPTOP
+                && base_cls == PCI_CLASS_NETWORK
+                && fallback_n < fallback_pci_nics.len()
+            {
+                fallback_pci_nics[fallback_n] = h;
+                fallback_n += 1;
+            }
+            if LAPTOP && base_cls == 4 {
+                sink.log(format_args!(
+                    "Multimedia {vendor_id:04x}:{device_id:04x} class={:06x}",
+                    class_dw >> 8
+                ));
+                if !leviathan_efi::hda::laptop_audio_supported(
+                    vendor_id, device_id, base_cls, sub_cls,
+                ) {
+                    continue;
+                }
+            }
+            if let Some(role) = classify_hda_pci_role(vendor_id, device_id, base_cls, sub_cls) {
+                let prio = role.priority();
+                let (mut seg, mut bus, mut dev, mut func) = (0usize, 0usize, 0usize, 0usize);
+                let bdf = if unsafe {
+                    ((*pci).get_location)(pci, &mut seg, &mut bus, &mut dev, &mut func)
+                } == EFI_SUCCESS
+                {
+                    PciBdf::new(seg as u16, bus as u8, dev as u8, func as u8)
+                } else {
+                    PciBdf::new(0, 0, 0, 0)
+                };
                 let mut bar0_lo = 0u32;
                 let mut bar0_hi = 0u32;
                 let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x10, 1, &mut bar0_lo) };
-                if ((bar0_lo >> 1) & 0x3) == 0x2 {
-                    let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x14, 1, &mut bar0_hi) };
+                let bar = if (bar0_lo & 0x1) == 0 {
+                    if ((bar0_lo >> 1) & 0x3) == 0x2 {
+                        let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x14, 1, &mut bar0_hi) };
+                    }
+                    ((bar0_hi as u64) << 32) | ((bar0_lo & 0xffff_fff0) as u64)
+                } else {
+                    0u64
+                };
+                hda_scan.record_candidate(HdaPciCandidate {
+                    bdf,
+                    vendor_id,
+                    device_id,
+                    base_class: base_cls,
+                    sub_class: sub_cls,
+                    bar0_phys: bar,
+                    role,
+                    priority: prio,
+                    selected: false,
+                });
+                let beats_current = match best_hda {
+                    Some((cur_p, ..)) => prio > cur_p,
+                    None => true,
+                };
+                if beats_current && bar != 0 {
+                    best_hda = Some((prio, pci, bdf, id_dw, sub_cls, bar));
                 }
-                let bar = ((bar0_hi as u64) << 32) | ((bar0_lo & 0xffff_fff0) as u64);
-                if bar != 0 {
+            }
+        }
+        let hda_bar0 = match best_hda {
+            Some((prio, pci, bdf, id_dw, sub_cls, bar)) => {
+                hda_scan.mark_selected(bdf, bar);
+                if !LAPTOP {
                     let mut cmd_sts = 0u32;
                     let _ = unsafe { ((*pci).pci_read)(pci, 2, 0x04, 1, &mut cmd_sts) };
                     cmd_sts |= (1 << 1) | (1 << 2) | (1 << 10);
                     let _ = unsafe { ((*pci).pci_write)(pci, 2, 0x04, 1, &cmd_sts) };
-                    sink.log(format_args!(
-                        "[LEV-EFI] PCI 0403 HDA id={:#010x} bar0={:#x}",
-                        id_dw, bar
-                    ));
-                    hda_bar0 = Some(bar);
                 }
+                sink.log(format_args!(
+                    "[LEV-EFI] PCI 04{:02x} HDA bdf={} id={:#010x} bar0={:#x} prio={}",
+                    sub_cls,
+                    FmtPciBdf(bdf),
+                    id_dw,
+                    bar,
+                    prio
+                ));
+                Some((bar, pci))
             }
+            None => None,
+        };
+        // Connect onboard laptop PCIe Ethernet UNDI/SNP controllers when virtio-net is absent.
+        for &fh in &fallback_pci_nics[..fallback_n] {
+            if nic_n >= preferred_nics.len() {
+                break;
+            }
+            let _ = unsafe { connect_fn(fh, null_mut(), null_mut(), 0) };
+            preferred_nics[nic_n] = fh;
+            nic_n += 1;
         }
         unsafe {
             let _ = free_pool_fn(list.cast());
         }
         match hda_bar0 {
-            Some(b) if nic_n >= 1 => Some((b, virtio_nics, nic_n)),
+            Some((b, pci)) if nic_n >= 1 || !require_nic => {
+                Some((b, hda_scan, preferred_nics, nic_n, pci))
+            }
             _ => None,
         }
     }
@@ -894,7 +1239,7 @@ pub mod snp_qemu_boot {
     unsafe fn try_open_usb_log(
         bs: &rnet_efi::uefi_ffi::EfiBootServices,
         image_handle: EfiHandle,
-    ) -> (*mut EfiFile, bool) {
+    ) -> (*mut EfiFileProtocol, bool, Option<UefiFatVolume>) {
         let handle_proto_fn: unsafe extern "win64" fn(
             EfiHandle,
             *const EfiGuid,
@@ -905,19 +1250,20 @@ pub mod snp_qemu_boot {
         if unsafe { handle_proto_fn(image_handle, &GUID_LOADED_IMAGE, &mut img_ptr) } != EFI_SUCCESS
             || img_ptr.is_null()
         {
-            return (null_mut(), false);
+            return (null_mut(), false, None);
         }
         let dev = unsafe { (*img_ptr.cast::<EfiLoadedImage>()).device_handle };
         let mut fs_ptr = null_mut();
         if unsafe { handle_proto_fn(dev, &GUID_SIMPLE_FS, &mut fs_ptr) } != EFI_SUCCESS
             || fs_ptr.is_null()
         {
-            return (null_mut(), false);
+            return (null_mut(), false, None);
         }
-        let fs = fs_ptr.cast::<EfiSimpleFs>();
-        let mut root: *mut EfiFile = null_mut();
+        let fs = fs_ptr.cast::<EfiSimpleFileSystemProtocol>();
+        let uefi_vol = unsafe { UefiFatVolume::from_raw(fs) };
+        let mut root: *mut EfiFileProtocol = null_mut();
         if unsafe { ((*fs).open_volume)(fs, &mut root) } != EFI_SUCCESS || root.is_null() {
-            return (null_mut(), false);
+            return (null_mut(), false, None);
         }
 
         let tag_name = [
@@ -931,14 +1277,16 @@ pub mod snp_qemu_boot {
             b'G' as u16,
             0,
         ];
-        let mut tag_file: *mut EfiFile = null_mut();
+        let mut tag_file: *mut EfiFileProtocol = null_mut();
         if unsafe { ((*root).open)(root, &mut tag_file, tag_name.as_ptr(), 1, 0) } != EFI_SUCCESS
             || tag_file.is_null()
         {
+            // A hand-copied `/EFI/BOOT/BOOTX64.EFI` on a physical laptop ESP without `RNET.TAG`
+            // defaults to interactive workstation mode (`continuous_soak = true`) with full FAT32 access.
             unsafe {
                 let _ = ((*root).close)(root);
             }
-            return (null_mut(), false);
+            return (null_mut(), true, uefi_vol);
         }
         let mut tag_buf = [0u8; 32];
         let mut tag_len = tag_buf.len();
@@ -947,17 +1295,31 @@ pub mod snp_qemu_boot {
         unsafe {
             let _ = ((*tag_file).close)(tag_file);
         }
-        let tag_slice = if ok_read { &tag_buf[..tag_len] } else { &[] };
+        let mut tag_slice: &[u8] = if ok_read { &tag_buf[..tag_len] } else { &[] };
+        while let Some((&b, rest)) = tag_slice.split_first() {
+            if b.is_ascii_whitespace() {
+                tag_slice = rest;
+            } else {
+                break;
+            }
+        }
+        while let Some((&b, rest)) = tag_slice.split_last() {
+            if b.is_ascii_whitespace() {
+                tag_slice = rest;
+            } else {
+                break;
+            }
+        }
         let is_diag = tag_slice == b"ARRNET-DIAG-1";
         let is_live = tag_slice == b"LEVIATHAN-LIVE-1";
         if !is_diag && !is_live {
             unsafe {
                 let _ = ((*root).close)(root);
             }
-            return (null_mut(), false);
+            return (null_mut(), true, uefi_vol);
         }
 
-        let log_name = [
+        let mut log_name = [
             b'L' as u16,
             b'E' as u16,
             b'V' as u16,
@@ -971,7 +1333,32 @@ pub mod snp_qemu_boot {
             b'T' as u16,
             0,
         ];
-        let mut out_file: *mut EfiFile = null_mut();
+        let mut out_file: *mut EfiFileProtocol = null_mut();
+        // Keep each attempt distinct, including a retry with SILENT.TXT.
+        if LAPTOP {
+            for index in 1..=9999 {
+                let mut v = index;
+                for digit in log_name[3..7].iter_mut().rev() {
+                    *digit = u16::from(b'0') + v % 10;
+                    v /= 10;
+                }
+                let status =
+                    unsafe { ((*root).open)(root, &mut out_file, log_name.as_ptr(), 1, 0) };
+                if status == EFI_ERROR | 14 {
+                    break;
+                }
+                if status != EFI_SUCCESS || out_file.is_null() || index == 9999 {
+                    unsafe {
+                        ((*root).close)(root);
+                    }
+                    return (null_mut(), false, None);
+                }
+                unsafe {
+                    ((*out_file).close)(out_file);
+                }
+                out_file = null_mut();
+            }
+        }
         let create_rw = 0x8000_0000_0000_0003u64;
         if unsafe { ((*root).open)(root, &mut out_file, log_name.as_ptr(), create_rw, 0) }
             != EFI_SUCCESS
@@ -981,7 +1368,7 @@ pub mod snp_qemu_boot {
         unsafe {
             let _ = ((*root).close)(root);
         }
-        (out_file, is_live)
+        (out_file, is_live, uefi_vol)
     }
 }
 
@@ -991,11 +1378,13 @@ pub mod hardware_boot {
     use core::net::{Ipv4Addr as CoreIpv4, SocketAddrV4};
     #[cfg(target_os = "uefi")]
     use core::panic::PanicInfo;
-    use core::ptr::{null, read_volatile};
+    use core::ptr::{null, read_volatile, write_volatile};
     use core::slice;
 
     use leviathan_efi::dsp_engine::BareMetalDspEngine;
-    use leviathan_efi::hda::{scan_ecam_for_hda, HdaController, HdaDmaLayout, HDA_DMA_PAGES};
+    use leviathan_efi::hda::{
+        scan_ecam_for_hda_with_report, HdaController, HdaDmaLayout, HdaPciScanReport, HDA_DMA_PAGES,
+    };
     use leviathan_efi::router::{
         DualFabricRouter, FabricId, RouteOp, RouterConfig, StudioRoute, SynthFabricConfig,
         DEFAULT_BYTEBUS_PORT, DEFAULT_RELAY_PORT,
@@ -1009,7 +1398,7 @@ pub mod hardware_boot {
     use rnet_efi::core_bridge::BareMetalRng;
     use rnet_efi::dma::{BounceArenaLayout, ARENA_ALLOC_PAGES, MAX_ISOLATED_NICS, PAGE_SIZE};
     use rnet_efi::gop_hud::{
-        DualConsole, GopStatusHud, HudHardwareIdentity, HudLiveTelemetry, NegCtrlState,
+        pack_rgb, DualConsole, GopStatusHud, HudHardwareIdentity, HudLiveTelemetry, NegCtrlState,
     };
     use rnet_efi::iommu::{
         ActiveIommu, AmdViController, AuxIommuDevice, MultiPortAmdViTableStorage,
@@ -1207,7 +1596,8 @@ pub mod hardware_boot {
                 "no Intel I225/I226 or Realtek RTL8125/8126 NICs found",
             );
         }
-        let hda_pci = match unsafe { scan_ecam_for_hda(mcfg) } {
+        let mut hda_pci_scan = HdaPciScanReport::empty();
+        let hda_pci = match unsafe { scan_ecam_for_hda_with_report(mcfg, &mut hda_pci_scan) } {
             Some(h) => h,
             None => halt_forever(&mut hud_opt, "no PCIe 0403 Intel HDA controller found"),
         };
@@ -1405,6 +1795,7 @@ pub mod hardware_boot {
             Ok(c) => c,
             Err(_) => halt_forever(&mut hud_opt, "PCIe Intel HDA init failed"),
         };
+        hda.set_pci_scan_report(hda_pci_scan);
 
         let mut rng = BareMetalRng::from_boot_entropy(
             [
@@ -1471,6 +1862,23 @@ pub mod hardware_boot {
             Some(r) => r,
             None => halt_forever(&mut hud_opt, "DualFabricRouter config invalid"),
         };
+        router.set_boot_gateways(
+            Some(CoreIpv4::new(
+                CTRL_PEER_IP[0],
+                CTRL_PEER_IP[1],
+                CTRL_PEER_IP[2],
+                CTRL_PEER_IP[3],
+            )),
+            nic1_opt.as_ref().map(|_| {
+                CoreIpv4::new(
+                    SYNTH_PEER_IP[0],
+                    SYNTH_PEER_IP[1],
+                    SYNTH_PEER_IP[2],
+                    SYNTH_PEER_IP[3],
+                )
+            }),
+        );
+        router.set_hda_topology(*hda.topology());
 
         if nic1_opt.is_some() {
             if let Some(route) = StudioRoute::new(
@@ -1512,18 +1920,19 @@ pub mod hardware_boot {
             None => None,
         };
 
+        let mut hw_identity = HudHardwareIdentity {
+            iommu_name: active_iommu.backend_name(),
+            iommu_mmio_phys: active_iommu.mmio_base_phys(),
+            neg_ctrl: NegCtrlState::Passed,
+            nic_vendor: nics_pci[0].vendor_id,
+            nic_device: nics_pci[0].device_id,
+            nic_bdf: nics_pci[0].bdf,
+            mac: nic0.mac_addr(),
+            local_ip: EthIpv4(CTRL_LOCAL_IP),
+            gateway_ip: EthIpv4(CTRL_PEER_IP),
+        };
         if let Some(hud) = hud_opt.as_mut() {
-            hud.render_identity(&HudHardwareIdentity {
-                iommu_name: active_iommu.backend_name(),
-                iommu_mmio_phys: active_iommu.mmio_base_phys(),
-                neg_ctrl: NegCtrlState::Passed,
-                nic_vendor: nics_pci[0].vendor_id,
-                nic_device: nics_pci[0].device_id,
-                nic_bdf: nics_pci[0].bdf,
-                mac: nic0.mac_addr(),
-                local_ip: EthIpv4(CTRL_LOCAL_IP),
-                gateway_ip: EthIpv4(CTRL_PEER_IP),
-            });
+            hud.render_identity(&hw_identity);
         }
 
         let _ = writeln!(
@@ -1541,6 +1950,8 @@ pub mod hardware_boot {
         let mut tx_frame = [0u8; 1514];
         let mut last_hud_sec = u64::MAX;
         let mut runtime_faults = 0u64;
+        let mut hw_was_blanked = false;
+        let mut hw_blank_y = 0u32;
 
         loop {
             let now_us = hda.poll_clock_us();
@@ -1573,8 +1984,18 @@ pub mod hardware_boot {
                 };
                 if let Some(raw) = rx_buf.get(..n) {
                     match eth0.rx_frame(raw, now_ms, &mut tx_frame) {
-                        Ok(RxOutcome::ArpHandled { tx_reply_len, .. }) if tx_reply_len > 0 => {
-                            let _ = nic0.submit_tx(&tx_frame[..tx_reply_len]);
+                        Ok(RxOutcome::ArpHandled {
+                            tx_reply_len,
+                            flushed_ipv4_ready,
+                        }) => {
+                            if tx_reply_len > 0 {
+                                let _ = nic0.submit_tx(&tx_frame[..tx_reply_len]);
+                            }
+                            if flushed_ipv4_ready {
+                                if let Ok(Some(flen)) = eth0.poll_tx(now_ms, &mut tx_frame) {
+                                    let _ = nic0.submit_tx(&tx_frame[..flen]);
+                                }
+                            }
                         }
                         Ok(RxOutcome::Ipv4Packet { payload, .. }) => {
                             router.receive_ipv4(FabricId::ControlPort0, now_us, payload);
@@ -1593,8 +2014,18 @@ pub mod hardware_boot {
                     };
                     if let Some(raw) = rx_buf.get(..n) {
                         match e1.rx_frame(raw, now_ms, &mut tx_frame) {
-                            Ok(RxOutcome::ArpHandled { tx_reply_len, .. }) if tx_reply_len > 0 => {
-                                let _ = n1.submit_tx(&tx_frame[..tx_reply_len]);
+                            Ok(RxOutcome::ArpHandled {
+                                tx_reply_len,
+                                flushed_ipv4_ready,
+                            }) => {
+                                if tx_reply_len > 0 {
+                                    let _ = n1.submit_tx(&tx_frame[..tx_reply_len]);
+                                }
+                                if flushed_ipv4_ready {
+                                    if let Ok(Some(flen)) = e1.poll_tx(now_ms, &mut tx_frame) {
+                                        let _ = n1.submit_tx(&tx_frame[..flen]);
+                                    }
+                                }
                             }
                             Ok(RxOutcome::Ipv4Packet { payload, .. }) => {
                                 router.receive_ipv4(FabricId::SynthPort1, now_us, payload);
@@ -1619,7 +2050,7 @@ pub mod hardware_boot {
                 heap_stats,
                 now_us,
                 |ipv4_pkt| {
-                    if let Ok(TxOutcome::FrameReady(len)) =
+                    if let Ok(TxOutcome::FrameReady(len) | TxOutcome::ArpRequestSent(len)) =
                         eth0.tx_ipv4(ipv4_pkt, now_ms, &mut tx_ctrl)
                     {
                         let _ = nic0.submit_tx(&tx_ctrl[..len]);
@@ -1627,7 +2058,7 @@ pub mod hardware_boot {
                 },
                 |ipv4_pkt| {
                     if let (Some(n1), Some(e1)) = (nic1_opt.as_mut(), eth1_opt.as_mut()) {
-                        if let Ok(TxOutcome::FrameReady(len)) =
+                        if let Ok(TxOutcome::FrameReady(len) | TxOutcome::ArpRequestSent(len)) =
                             e1.tx_ipv4(ipv4_pkt, now_ms, &mut tx_synth)
                         {
                             let _ = n1.submit_tx(&tx_synth[..len]);
@@ -1635,6 +2066,81 @@ pub mod hardware_boot {
                     }
                 },
             );
+            if let Some((c_net, s_net)) = router.take_pending_l2_reconfig() {
+                if let Ok(mut new_e0) = EthInterface::<16>::new(InterfaceConfig {
+                    local_mac: nic0.mac_addr(),
+                    local_ip: EthIpv4(c_net.local_ip.octets()),
+                    netmask: EthIpv4(c_net.netmask.octets()),
+                    gateway: c_net.gateway.map(|g| EthIpv4(g.octets())),
+                    rx_policy: Default::default(),
+                    arp: Default::default(),
+                }) {
+                    if let Ok(len) = new_e0.encode_gratuitous_arp(&mut tx_frame) {
+                        let _ = nic0.submit_tx(&tx_frame[..len]);
+                    }
+                    eth0 = new_e0;
+                    hw_identity.local_ip = EthIpv4(c_net.local_ip.octets());
+                    hw_identity.gateway_ip =
+                        EthIpv4(c_net.gateway.unwrap_or(CoreIpv4::new(0, 0, 0, 0)).octets());
+                    if !router.is_screen_blanked() {
+                        if let Some(hud) = hud_opt.as_mut() {
+                            hud.render_identity(&hw_identity);
+                        }
+                    }
+                }
+                if let (Some(n1), Some(sn)) = (nic1_opt.as_mut(), s_net) {
+                    if let Ok(mut new_e1) = EthInterface::<16>::new(InterfaceConfig {
+                        local_mac: n1.mac_addr(),
+                        local_ip: EthIpv4(sn.local_ip.octets()),
+                        netmask: EthIpv4(sn.netmask.octets()),
+                        gateway: sn.gateway.map(|g| EthIpv4(g.octets())),
+                        rx_policy: Default::default(),
+                        arp: Default::default(),
+                    }) {
+                        if let Ok(len) = new_e1.encode_gratuitous_arp(&mut tx_frame) {
+                            let _ = n1.submit_tx(&tx_frame[..len]);
+                        }
+                        eth1_opt = Some(new_e1);
+                    }
+                }
+            }
+            if let Some(ov) = router.pop_pending_hda_override() {
+                let _ = unsafe { hda.apply_pin_override(ov, |us| clock.delay_us(us)) };
+                if !router.has_pending_hda_overrides() {
+                    router.set_hda_topology(*hda.topology());
+                }
+            }
+
+            let _ = router.poll_headless_blank_timeout(now_us);
+            let now_blanked = router.is_screen_blanked();
+            if now_blanked && !hw_was_blanked {
+                hw_blank_y = 0;
+            } else if !now_blanked && hw_was_blanked {
+                if let Some(hud) = hud_opt.as_mut() {
+                    hud.render_identity(&hw_identity);
+                }
+                last_hud_sec = u64::MAX;
+            }
+            hw_was_blanked = now_blanked;
+
+            if now_blanked {
+                if let Some(fb) = gop_fb {
+                    if hw_blank_y < fb.height {
+                        let y_end = hw_blank_y.saturating_add(16).min(fb.height);
+                        let black = pack_rgb(fb.format, 0, 0, 0);
+                        let base = fb.fb_base_phys as *mut u32;
+                        for y in hw_blank_y..y_end {
+                            let row_off = (y as usize).saturating_mul(fb.stride_pixels as usize);
+                            for x in 0..(fb.width as usize) {
+                                if (row_off + x) * 4 < fb.fb_size_bytes {
+                                    unsafe { write_volatile(base.add(row_off + x), black) };
+                                }
+                            }
+                        }
+                        hw_blank_y = y_end;
+                    }
+                }
+            }
 
             // 1 Hz GOP HUD telemetry refresh + runtime IOMMU fault monitor
             let up_sec = now_ms / 1_000;
@@ -1643,16 +2149,18 @@ pub mod hardware_boot {
                 if active_iommu.poll_and_clear_fault().is_some() {
                     runtime_faults = runtime_faults.saturating_add(1);
                 }
-                if let Some(hud) = hud_opt.as_mut() {
-                    let m = router.metrics();
-                    hud.render_telemetry(&HudLiveTelemetry {
-                        uptime_secs: up_sec,
-                        link_up: nic0.is_link_up(),
-                        eth: *eth0.stats(),
-                        icmp_echo_replies: m.bbl1_tx,
-                        udp_replies: m.bbl1_rx_accepted + m.relayed_frames,
-                        runtime_iommu_faults: runtime_faults,
-                    });
+                if !now_blanked {
+                    if let Some(hud) = hud_opt.as_mut() {
+                        let m = router.metrics();
+                        hud.render_telemetry(&HudLiveTelemetry {
+                            uptime_secs: up_sec,
+                            link_up: nic0.is_link_up(),
+                            eth: *eth0.stats(),
+                            icmp_echo_replies: m.bbl1_tx,
+                            udp_replies: m.bbl1_rx_accepted + m.relayed_frames,
+                            runtime_iommu_faults: runtime_faults,
+                        });
+                    }
                 }
             }
         }
@@ -1673,5 +2181,7 @@ pub mod hardware_boot {
 #[cfg(not(target_os = "uefi"))]
 fn main() {
     leviathan_efi::fpu::init_host_or_noop_mxcsr();
-    println!("Build for UEFI with: ./scripts/build_uefi.sh [snp-qemu|soak-qemu|live-qemu|hardware]");
+    println!(
+        "Build for UEFI with: ./scripts/build_uefi.sh [snp-qemu|soak-qemu|live-qemu|hardware]"
+    );
 }

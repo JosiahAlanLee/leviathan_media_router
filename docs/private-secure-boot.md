@@ -1,0 +1,32 @@
+# Private Secure Boot development
+
+The offline x86-64 tracker can be signed with a local development certificate and tested with QEMU/KVM. The test enrolls the public certificate only in disposable OVMF variable stores. It never edits the host firmware, a physical disk or the original image. Stock computers have no reason to trust this certificate.
+
+## Build and sign
+
+Use the offline SSE2 prerequisites in the README plus OpenSSL, sbsigntool, mtools and zip. Use a trusted checkout and review the build before signing. Run the initialization command only once per developer.
+
+```sh
+bash scripts/sign_efi.sh init
+RUSTC_BOOTSTRAP=1 bash scripts/build_uefi.sh l14-sse2
+bash scripts/sign_efi.sh sign
+```
+
+The key directory is `${XDG_DATA_HOME:-$HOME/.local/share}/leviathan-efi/dev-signing`. Initialization refuses to replace an existing directory. The three-year RSA development key is unencrypted for local automation and restricted by filesystem permissions. Keep it outside source control, build artifacts and shared folders. Anyone with the private key can sign software trusted by these test VMs. Use a separate protected identity for production.
+
+The signer checks the source image against the compiled EFI file and verifies the signed copy. Outputs in `target/uefi/private/` include a signed image, USB ZIP, standalone EFI, public certificate and checksums. The ZIP contains only the signed boot file and volume marker. Rebuild and sign again when the code changes.
+
+## Verify in KVM
+
+Install virt-firmware (Ubuntu package python3-virt-firmware), QEMU x86, 4 MiB OVMF with Secure Boot, Python 3 and the tools above. Set RNET_VM_PREFIX for a nonstandard QEMU installation and OVMF_DIR for a separate firmware directory. Run from the repository root.
+
+```sh
+bash scripts/test_secure_boot.sh
+```
+
+Each run creates a test directory under the private build outputs. The script provisions temporary platform and exchange certificates, discards their private keys and puts only the tracker signing certificate in the image trust database. It boots three copies using Q35 with SMM, protected flash and separate copies of the same enrolled variables.
+
+- The signed image must start from USB, initialize audio, render music and shut down through the UI.
+- The original unsigned executable and a copy changed after signing must both fail signature verification and receive a USB-specific firmware denial without creating a tracker log.
+
+Inspect enrollment.txt, the serial traces and signed.log in the printed evidence directory. The VMs use emulated HDA with no host audio output. No physical hardware compatibility or public trust is implied.
