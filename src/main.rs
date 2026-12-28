@@ -277,9 +277,15 @@ pub mod snp_qemu_boot {
         let (usb_file, continuous_soak, mut uefi_vol_opt) =
             unsafe { try_open_usb_log(bs, image_handle) };
         let mut sink = Sink { usb_file };
-        sink.log(format_args!(
+        if LAPTOP {
+            sink.log(format_args!(
+                "[LEV-EFI] BEGIN Leviathan offline USB tracker v0.2 (Intel HDA incl. 0f04)"
+            ));
+        } else {
+            sink.log(format_args!(
             "[LEV-EFI] BEGIN Leviathan UEFI Media Router v0.2 (ReclaimingHeap + Dual-SNP + Intel HDA 48kHz + GOP Console)"
         ));
+        }
 
         if LAPTOP && (usb_file.is_null() || !continuous_soak || uefi_vol_opt.is_none()) {
             unsafe {
@@ -345,7 +351,7 @@ pub mod snp_qemu_boot {
             if let (Some(fb), Some(vol)) = (gop_fb, uefi_vol_opt.as_mut()) {
                 unsafe { laptop::run(system_table, &mut sink, fb, vol) }
             } else {
-                sink.log(format_args!("L14 missing linear GOP or boot filesystem"));
+                sink.log(format_args!("USB missing linear GOP or boot filesystem"));
                 return EFI_ERROR | 3;
             }
         }
@@ -1040,9 +1046,9 @@ pub mod snp_qemu_boot {
                     "Multimedia {vendor_id:04x}:{device_id:04x} class={:06x}",
                     class_dw >> 8
                 ));
-                // Intel PCH audio normally lives at 00:1f.3. OVMF uses ICH6.
-                // Avoid treating unrelated multimedia devices as HDA.
-                if vendor_id != 0x8086 || !matches!(device_id, 0x51c8 | 0x51ca | 0x2668) {
+                if !leviathan_efi::hda::laptop_audio_supported(
+                    vendor_id, device_id, base_cls, sub_cls,
+                ) {
                     continue;
                 }
             }

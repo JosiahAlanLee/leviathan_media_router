@@ -139,6 +139,18 @@ pub const fn classify_hda_pci_role(
     }
 }
 
+/// Only probe known Intel controllers in the offline USB profile. The HP
+/// exposes Bay Trail HD Audio (0f04), distinct from its LPE DSP (0f28).
+pub const fn laptop_audio_supported(vendor: u16, device: u16, base: u8, sub: u8) -> bool {
+    vendor == 0x8086
+        && base == PCI_CLASS_MULTIMEDIA
+        && match device {
+            0x0f04 | 0x2668 => sub == PCI_SUBCLASS_HDA,
+            0x51c8 | 0x51ca => matches!(sub, PCI_SUBCLASS_HDA | PCI_SUBCLASS_AUDIO_DSP),
+            _ => false,
+        }
+}
+
 /// Scores a PCI function as an Intel HDA controller candidate (`higher = preferred`),
 /// ranking analog Intel PCH / AMD FCH `0403` controllers (`40`) and other chipset
 /// `0403` controllers (`30`) above Intel Smart Sound Technology `0401` (`20`) and
@@ -1455,6 +1467,22 @@ impl HdaController {
     pub unsafe fn init(
         bar0: usize,
         dma: HdaDmaLayout,
+        delay_us: impl FnMut(u64),
+    ) -> Result<Self, HdaError> {
+        // SAFETY: same mapping and lifetime requirements as prepare().
+        let mut ctl = unsafe { Self::prepare(bar0, dma, delay_us)? };
+        ctl.start_output();
+        Ok(ctl)
+    }
+
+    /// Configure the codec and prefill the silent ring. The USB tracker must
+    /// finish slow firmware file operations before starting the playback clock.
+    ///
+    /// # Safety
+    /// Same mapped BAR, bus mastering and exclusive DMA pages as init().
+    pub unsafe fn prepare(
+        bar0: usize,
+        dma: HdaDmaLayout,
         mut delay_us: impl FnMut(u64),
     ) -> Result<Self, HdaError> {
         // Zero all 3 DMA pages before touching hardware pointers.
@@ -1646,7 +1674,7 @@ impl HdaController {
         }
         fence(Ordering::SeqCst);
 
-        // 5. Reset Output Stream 0 (`out_sd_base`), program CBL/LVI/FMT/BDPL/BDPU, and start DMA.
+        // 5. Reset Output Stream 0 (`out_sd_base`), program CBL/LVI/FMT/BDPL/BDPU.
         // SAFETY: `out_sd_base` validated from `GCAP` (`oss >= 1`).
         unsafe {
             let sd = ctl.out_sd_base;
@@ -1673,13 +1701,55 @@ impl HdaController {
             ctl.w32(sd + SD_BDPL, ctl.dma.bdl_dma() as u32);
             ctl.w32(sd + SD_BDPU, (ctl.dma.bdl_dma() >> 32) as u32);
             ctl.w8(sd + SD_CTL_BYTE2, HDA_OUTPUT_STREAM_TAG << 4);
-
-            ctl.clock = WalclkClock::new(ctl.r32(REG_WALCLK));
-            ctl.scheduler = LpibScheduler::new_prefilled();
-            ctl.w8(sd + SD_CTL_BYTE0, 0x02); // RUN = 1 (no IRQ)
         }
 
         Ok(ctl)
+    }
+
+    /// Begin polling a freshly prepared output stream.
+    pub fn start_output(&mut self) {
+        // SAFETY: prepare validated the stream descriptor and DMA mapping.
+        unsafe {
+            self.clock = WalclkClock::new(self.r32(REG_WALCLK));
+            self.w8(self.out_sd_base + SD_CTL_BYTE0, 0x02);
+        }
+    }
+
+    /// Snapshot the hardware cursor and status before stopping the output.
+    /// Keep the common buffer mapped until firmware shutdown.
+    #[cfg(feature = "l14")]
+    pub fn stop_output(&mut self) -> (u32, u8) {
+        // SAFETY: the same output descriptor remains mapped for this session.
+        unsafe {
+            let sd = self.out_sd_base;
+            let state = (self.r32(sd + SD_LPIB), self.r8(sd + SD_STS));
+            self.w8(sd + SD_CTL_BYTE0, 0);
+            state
+        }
+    }
+
+    /// Read back the codec's output enables separately from the requested route.
+    #[cfg(feature = "l14")]
+    pub fn read_pin_enables(
+        &mut self,
+        pin: HdaPinRoute,
+        mut delay: impl FnMut(u64),
+    ) -> (Option<u8>, Option<u8>) {
+        // SAFETY: prepare left the command and response rings running.
+        unsafe {
+            let ctl = self
+                .cmd(self.codec_cad, pin.nid, 0xf0700, &mut delay)
+                .ok()
+                .map(|v| v as u8);
+            let eapd = if pin.pin_cap & (1 << 16) != 0 {
+                self.cmd(self.codec_cad, pin.nid, 0xf0c00, &mut delay)
+                    .ok()
+                    .map(|v| v as u8)
+            } else {
+                None
+            };
+            (ctl, eapd)
+        }
     }
 
     unsafe fn cmd(
@@ -2461,6 +2531,24 @@ mod tests {
             encode_verb(0, 2, 0x20000 | (HDA_FMT_48K_16BIT_STEREO as u32)),
             0x0022_0011
         );
+    }
+
+    #[test]
+    fn usb_audio_probe_matches_hp_log_and_rejects_unrelated_devices() {
+        assert!(laptop_audio_supported(0x8086, 0x0f04, 4, 3));
+        assert_eq!(
+            classify_hda_pci_role(0x8086, 0x0f04, 4, 3),
+            Some(HdaPciRole::AnalogChipset0403)
+        );
+        assert!(laptop_audio_supported(0x8086, 0x2668, 4, 3));
+        for id in [0x51c8, 0x51ca] {
+            assert!(laptop_audio_supported(0x8086, id, 4, 1));
+            assert!(laptop_audio_supported(0x8086, id, 4, 3));
+        }
+        assert!(!laptop_audio_supported(0x8086, 0x0f04, 4, 1));
+        assert!(!laptop_audio_supported(0x8086, 0x0f04, 2, 3));
+        assert!(!laptop_audio_supported(0x8086, 0x0f28, 4, 3));
+        assert!(!laptop_audio_supported(0x1002, 0x0f04, 4, 3));
     }
 
     #[test]

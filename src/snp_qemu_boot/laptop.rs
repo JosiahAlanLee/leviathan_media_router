@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Offline UEFI workstation for the Intel L14. Services and the boot volume
+// Offline UEFI workstation for supported Intel laptops. Services and the boot volume
 // remain owned by firmware. No SNP, ECAM walk, or IOMMU takeover.
 use super::*;
 use leviathan_efi::console::{tracker::Editor, ConsoleKey};
@@ -37,12 +37,12 @@ unsafe fn map_audio(pci: *mut EfiPciIo, sink: &mut Sink) -> Option<HdaDmaLayout>
 }
 
 unsafe fn audio(bs: &EfiBootServices, sink: &mut Sink) -> Option<HdaController> {
-    sink.log(format_args!("L14 PCI audio scan"));
+    sink.log(format_args!("USB PCI audio scan"));
     let (bar, scan, _, _, pci) = unsafe { discover_qemu_pci_devices(bs, sink, false) }?;
     let dma = unsafe { map_audio(pci, sink) }?;
     sink.log(format_args!("HDA starting codec probe"));
     let mut hda = match unsafe {
-        HdaController::init(bar as usize, dma, |us| {
+        HdaController::prepare(bar as usize, dma, |us| {
             let _ = (bs.stall)(us as usize);
         })
     } {
@@ -59,7 +59,25 @@ unsafe fn audio(bs: &EfiBootServices, sink: &mut Sink) -> Option<HdaController> 
     for line in report.lines() {
         sink.log(format_args!("{line}"));
     }
+    for i in 0..usize::from(hda.topology().pin_len) {
+        let pin = hda.topology().pins[i];
+        let (ctl, eapd) = hda.read_pin_enables(pin, |us| unsafe {
+            let _ = (bs.stall)(us as usize);
+        });
+        sink.log(format_args!(
+            "HDA readback nid={:#04x} ctl={ctl:x?} eapd={eapd:x?}",
+            pin.nid
+        ));
+    }
     Some(hda)
+}
+
+fn stop_audio(card: &mut HdaController, sink: &mut Sink, peak: u16) {
+    let (lpib, status) = card.stop_output();
+    sink.log(format_args!(
+        "HDA stop lpib={lpib} status={status:#04x} monitor_peak={peak} xruns={}",
+        card.xruns()
+    ));
 }
 
 pub(super) unsafe fn run(
@@ -112,12 +130,15 @@ pub(super) unsafe fn run(
     let mut last_ui = 0;
     let mut soft_us = 0u64;
     let mut no_progress = 0usize;
-    let mut confirmed = false;
+    let mut monitor_peak = 0u16;
     sink.log(format_args!(
-        "L14 TRACKER READY audio={} ports=0 score_bpm_tenths={} stopped=true",
+        "USB TRACKER READY audio={} ports=0 score_bpm_tenths={} stopped=true",
         hda.is_some(),
         dsp.bpm_tenths()
     ));
+    if let Some(card) = &mut hda {
+        card.start_output();
+    }
     loop {
         let mut render = |pcm: &mut [[i16; 2]; HDA_QUANTUM_FRAMES]| {
             dsp.render_quantum(None, pcm, None);
@@ -125,6 +146,7 @@ pub(super) unsafe fn run(
             // Monitor level is independent of tracker mix and recorded take.
             for sample in pcm.iter_mut().flatten() {
                 *sample = (i32::from(*sample) * i32::from(gain) / 100) as i16;
+                monitor_peak = monitor_peak.max(sample.unsigned_abs());
             }
         };
         let mut durations = [0; 8];
@@ -137,10 +159,6 @@ pub(super) unsafe fn run(
             });
             if count > 0 {
                 no_progress = 0;
-                if !confirmed {
-                    sink.log(format_args!("HDA stream advancing"));
-                    confirmed = true;
-                }
             } else {
                 no_progress += 1;
             }
@@ -152,6 +170,9 @@ pub(super) unsafe fn run(
             soft_us
         };
         if no_progress >= 4000 {
+            if let Some(card) = &mut hda {
+                stop_audio(card, sink, monitor_peak);
+            }
             sink.log(format_args!(
                 "HDA stream stalled, switching to silent editing"
             ));
@@ -228,8 +249,11 @@ pub(super) unsafe fn run(
             let _ = (bs.stall)(if hda.is_some() { 250 } else { 1333 });
         }
     }
+    if let Some(card) = &mut hda {
+        stop_audio(card, sink, monitor_peak);
+    }
     sink.log(format_args!(
-        "L14 power off frames={} xruns={} misses={:?}",
+        "USB power off frames={} xruns={} misses={:?}",
         dsp.rendered_frames(),
         hda.as_ref().map_or(0, HdaController::xruns),
         dsp.audio_timing(0).deadline_misses
