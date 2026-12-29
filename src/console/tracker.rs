@@ -2,6 +2,7 @@
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
 mod block;
 mod browser;
+mod desk;
 mod history;
 mod instruments;
 mod mixer;
@@ -45,6 +46,7 @@ pub struct Editor {
     history: History,
     mouse: mouse::Mouse,
     files: browser::Files,
+    desk: desk::Desk,
     picker: Option<instruments::Picker>,
     rec: crate::recorder::Recorder,
     open: bool,
@@ -106,6 +108,17 @@ impl Editor {
     pub fn visible(&self) -> bool {
         self.open
     }
+    fn save_score(&mut self, d: &Dsp, vol: &mut dyn FatVolume) {
+        self.msg = if !vol.available() {
+            "Stop playback and wait for silence before USB save/load."
+        } else {
+            d.save_tracker(vol).err().unwrap_or(if vol.volatile() {
+                "RAM only - no writable boot volume"
+            } else {
+                "Score saved and verified"
+            })
+        };
+    }
     pub fn input(
         &mut self,
         key: ConsoleKey,
@@ -114,6 +127,25 @@ impl Editor {
         c: &mut WorkstationConsole,
     ) -> bool {
         self.cancel_drag();
+        if self.desk.open {
+            if key == F2 {
+                self.save_score(d, vol);
+                c.ui_dirty = true;
+            } else {
+                self.desk_key(key, d, c);
+            }
+            return true;
+        }
+        if key == Char(b'!')
+            && self.open
+            && !self.browsing()
+            && !self.rec.active()
+            && self.order.is_none()
+            && self.tempo.is_none()
+        {
+            self.show_desk(c);
+            return true;
+        }
         if self.picker.is_some() {
             self.instrument_key(c, d, key);
             return true;
@@ -284,13 +316,7 @@ impl Editor {
             }
 
             F1 => self.msg = "Z = C, S = C#, X = D. Tab then - or = edits the highlighted field.",
-            F2 => {
-                self.msg = d.save_tracker(vol).err().unwrap_or(if vol.volatile() {
-                    "RAM only - no writable boot volume"
-                } else {
-                    "Score saved and verified"
-                })
-            }
+            F2 => self.save_score(d, vol),
             F4 => match d.load_tracker(vol) {
                 Ok(()) => {
                     self.history = History::default();
@@ -496,6 +522,10 @@ impl Editor {
 
     pub fn draw(&mut self, c: &mut WorkstationConsole, d: &Dsp, timing: AudioTiming) {
         c.ui_dirty = false;
+        if self.desk.open {
+            self.draw_desk(c, d);
+            return;
+        }
         if let Some(picker) = self.picker {
             picker.draw(c, d);
             return;
@@ -829,7 +859,7 @@ impl Editor {
                 65,
                 gold,
                 BLACK,
-                "GAIN {} {:3}%   Shift , / .",
+                "GAIN {} {:3}%",
                 self.lane,
                 lane.level_millis / 10
             );
@@ -847,6 +877,8 @@ impl Editor {
                 main,
                 BAR,
             );
+            let (x, y) = desk::button(c);
+            text!(y, x, main, SELECT, " MIXER ");
         }
         self.draw_mix(c, d);
         if selection.is_some() {

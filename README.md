@@ -155,6 +155,10 @@ Use 0–7 for lanes, arrows or Home/End to select, Page Up/Down on compact displ
 
 **Editor colors.** The tracker, piano roll and file manager share a CrunchBang-inspired charcoal theme. Slate blue marks the selection. Sand marks the active corner of a block, the pitch cursor and parameter locks. The piano roll draws the current lane in pale blue and other lanes as thin gray lines. Sage follows playback and lights the stereo meters. Amber and red mark high levels and clipping.
 
+**Graphical mixer.** Click **MIXER** or press **!** from the tracker or piano roll. Each strip controls one lane across every pattern. Drag the vertical fader for 0–125% gain and the horizontal sliders for stereo pan, Delay and Space FX sends. Space FX feeds the shared Spoon Bender return. A zero send removes that lane’s additional contribution. Mute preserves the settings. Right-click a control to center pan, clear a send or restore 100% gain. The green tick marks unity. The stereo peaks and clip lights show the master output.
+
+Use 0–7 or Left/Right to select a strip, Tab to cycle controls, Up/Down for 1% steps, M to mute and Space to play or pause. Each drag is one undo step. A/F undo and redo. Changes take effect immediately. Stop playback and wait for tails before Save (F2). Back or Esc returns to the previous view. Run `bash scripts/test_graphical_mixer.sh` after the l14-sse2 build on a KVM host to test live playback, USB mouse input and project recall.
+
 **Mix levels.** Use Left/Right in the tracker or Page Up/Down in the piano roll to select a lane. The gain controls affect that lane across the score, support A/F undo and redo, and save with F2. The monitor keys only affect headphone playback.
 
 The L/R meters show sample peaks after limiting and before monitor attenuation. They hold for 167 ms and fall about 30 dB per second. Red CLIP means that side crossed full scale **before** limiting within the last 1.5 seconds of rendered audio. Reduce lane gains to leave headroom. A clean meter cannot rule out drive inside a voice or distortion downstream. The kick deliberately saturates its oscillator before the lane fader.

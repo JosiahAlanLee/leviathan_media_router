@@ -68,6 +68,7 @@ pub(super) enum Value {
     Timing(PlaybackRate, f32),
     Patch(leviathan_dsp::LanePatch),
     Level(i32),
+    Mix(desk::Control, i32),
     Audible(bool),
     Tempo(u32),
     Order(Vec<u8>),
@@ -96,6 +97,7 @@ impl Value {
             Self::Note(n) => *n != pat.lanes[l][r],
             Self::Timing(rate, swing) => *rate != pat.rate || *swing != pat.swing,
             Self::Patch(patch) => *patch != d.lane_patch(l),
+            Self::Mix(field, v) => *v != field.get(d.lane_snapshot(l).unwrap()),
             Self::Level(v) => *v != d.lane_snapshot(l).unwrap().level_millis,
             Self::Audible(v) => *v != (d.audible_mask() & (1 << l) != 0),
             Self::Tempo(v) => *v != d.bpm_tenths(),
@@ -128,6 +130,11 @@ impl Value {
                 let current = d.lane_patch(l);
                 d.replace_lane_patch(l, *patch);
                 *patch = current;
+            }
+            Self::Mix(field, v) => {
+                let current = field.get(d.lane_snapshot(l).unwrap());
+                field.set(d, l, *v);
+                *v = current;
             }
             Self::Level(v) => {
                 let old = d.lane_snapshot(l).unwrap().level_millis;
@@ -307,6 +314,126 @@ mod tests {
             if let Some(key) = self.editor.take_file_key() {
                 self.press(&[key]);
             }
+        }
+    }
+
+    #[test]
+    fn mixer_gestures_are_lane_local_and_undoable() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        let snapshot = |s: &Session, l| s.dsp.lane_snapshot(l).unwrap();
+        let untouched = snapshot(&s, 1);
+        let original = snapshot(&s, 0);
+        s.click(84, 22);
+        assert!(s.editor.desk.open);
+        s.point(8, 33, true, false);
+        s.point(22, 27, true, false);
+        s.point(62, 4, true, false);
+        s.point(62, 4, false, false);
+        assert_eq!(snapshot(&s, 0).level_millis, 1250);
+        assert_eq!(snapshot(&s, 1), untouched);
+        assert_eq!(s.editor.history.counts(), (1, 0));
+        s.press(&[UNDO]);
+        assert_eq!(snapshot(&s, 0), original);
+        s.press(&[REDO]);
+        s.click(2, 6);
+        s.click(14, 9);
+        s.click(8, 12);
+        s.click(8, 34);
+        let edited = snapshot(&s, 0);
+        assert_eq!(
+            (
+                edited.pan_millis,
+                edited.delay_send_millis,
+                edited.fx_send_millis,
+                edited.audible
+            ),
+            (-1000, 1000, 500, false)
+        );
+        s.press(&[UNDO; 5]);
+        assert_eq!(snapshot(&s, 0), original);
+        s.press(&[REDO; 5]);
+        assert_eq!(snapshot(&s, 0), edited);
+        for row in [6, 9, 12, 22] {
+            s.point(8, row, false, true);
+            s.point(8, row, false, false);
+        }
+        let reset = snapshot(&s, 0);
+        assert_eq!(
+            (
+                reset.level_millis,
+                reset.pan_millis,
+                reset.delay_send_millis,
+                reset.fx_send_millis
+            ),
+            (1000, 0, 0, 0)
+        );
+        assert!(!reset.audible);
+        assert_eq!(snapshot(&s, 1), untouched);
+    }
+
+    #[test]
+    fn mixer_compact_all_strips_and_roll_return() {
+        let mut s = Session::new();
+        s.console.cols = 64;
+        s.console.rows = 22;
+        s.press(&[Char(b'8')]);
+        s.click(16, 0);
+        for lane in 0..8 {
+            let x = 8 * lane;
+            s.click(x + 6, 5);
+            s.click(x + 3, 7);
+            s.click(x + 6, 9);
+            s.click(x + 3, 17);
+            s.click(x + 3, 18);
+            let st = s.dsp.lane_snapshot(lane).unwrap();
+            assert_eq!(
+                (
+                    st.pan_millis,
+                    st.delay_send_millis,
+                    st.fx_send_millis,
+                    st.level_millis,
+                    st.audible
+                ),
+                (1000, 500, 1000, 0, false)
+            );
+        }
+        s.editor
+            .draw(&mut s.console, &s.dsp, AudioTiming::default());
+        s.press(&[Up, Tab, Down, Char(b'm'), Escape]);
+        assert!(!s.editor.browsing());
+        assert!(s.editor.roll.is_some());
+        let last = s.dsp.lane_snapshot(7).unwrap();
+        assert_eq!(
+            (last.level_millis, last.pan_millis, last.audible),
+            (10, 990, true)
+        );
+    }
+
+    #[test]
+    fn mixer_send_changes_rendered_audio() {
+        for row in [9, 12] {
+            let mut s = Session::new();
+            let mut reference = Session::new();
+            s.console.cols = 116;
+            s.console.rows = 40;
+            s.press(&[Char(b'!')]);
+            s.click(14, row);
+            s.dsp.set_playing(true);
+            reference.dsp.set_playing(true);
+            let mut a = [[0; 2]; crate::hda::HDA_QUANTUM_FRAMES];
+            let mut b = a;
+            let mut changed = false;
+            for _ in 0..256 {
+                s.dsp.render_quantum(None, &mut a, None);
+                reference.dsp.render_quantum(None, &mut b, None);
+                if a != b {
+                    changed = true;
+                    break;
+                }
+            }
+            assert!(changed, "No audible DSP change for send row {row}");
         }
     }
 
