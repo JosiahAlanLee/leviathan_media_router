@@ -297,7 +297,61 @@ mod tests {
         fn click(&mut self, col: usize, row: usize) {
             self.point(col, row, true, false);
             self.point(col, row, false, false);
+            if let Some(key) = self.editor.take_file_key() {
+                self.press(&[key]);
+            }
         }
+    }
+
+    #[test]
+    fn file_browser_cancel_corrupt_and_restore() {
+        let mut s = Session::new();
+        let level = |s: &Session| s.dsp.lane_snapshot(0).unwrap().level_millis;
+        s.disk.write_file("/SONG00.LVT", b"bad").unwrap();
+        s.disk.write_file("/OTHER.LVT", b"ignored").unwrap();
+        s.disk.write_file("/TAKE01.WAV", b"audio").unwrap();
+        assert_eq!(s.disk.tracker_files().unwrap().0.len(), 2);
+        s.dsp.set_playing(true);
+        s.click(95, 22);
+        assert!(!s.editor.browsing());
+        s.dsp.set_playing(false);
+        s.click(95, 22);
+        assert!(s.editor.browsing());
+        s.click(80, 2);
+        assert_eq!(s.disk.read_file("/SONG00.LVT", &mut [0; 3]), Ok(3));
+        s.press(&[Escape, Char(b'<'), Char(b'`'), Char(b'3'), Enter, Enter]);
+        assert!(s.editor.browsing());
+        s.press(&[Escape, UNDO]);
+        assert_eq!(level(&s), 780);
+        s.press(&[REDO, Char(b'`'), Char(b'4'), Enter, Enter]);
+        assert!(s.editor.browsing());
+        s.click(5, 8);
+        s.click(24, 7);
+        s.click(90, 30);
+        s.click(78, 30);
+        assert!(s.editor.browsing());
+        assert_eq!(level(&s), 730);
+        s.press(&[Enter, Enter, UNDO]);
+        assert!(!s.editor.browsing());
+        assert_eq!(level(&s), 780);
+    }
+
+    #[test]
+    fn paged_snapshot_and_full_directory() {
+        let mut s = Session::new();
+        for i in 0..63 {
+            s.disk
+                .write_file(&alloc::format!("/SONG{i:02}.LVT"), b"x")
+                .unwrap();
+        }
+        s.console.cols = 64;
+        s.console.rows = 22;
+        s.click(60, 1);
+        s.press(&[F2, F2]);
+        assert_eq!(s.disk.tracker_files().unwrap().0.len(), 64);
+        assert!(s.disk.read_file("/SONG64.LVT", &mut [0]).is_err());
+        s.press(&[Home, PageDown, End, Enter, Enter]);
+        assert!(!s.editor.browsing());
     }
 
     #[test]

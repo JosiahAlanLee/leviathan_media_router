@@ -52,7 +52,7 @@ const COL_FG_ACCENT: u8 = 6;
 const COL_FG_OK: u8 = 7;
 const COL_FG_WARN: u8 = 8;
 const COL_FG_ERR: u8 = 9;
-const PALETTE_LEN: usize = 10;
+const PALETTE_LEN: usize = 16;
 
 /// UEFI 2.10 `EFI_INPUT_KEY` (`UefiSpec.h` §12.3).
 #[repr(C)]
@@ -294,6 +294,12 @@ impl WorkstationConsole {
                     pack_rgb(info.format, 0x2e, 0xcc, 0x71), // COL_FG_OK
                     pack_rgb(info.format, 0xf3, 0x9c, 0x12), // COL_FG_WARN
                     pack_rgb(info.format, 0xe7, 0x4c, 0x3c), // COL_FG_ERR
+                    pack_rgb(info.format, 20, 21, 22),
+                    pack_rgb(info.format, 36, 37, 38),
+                    pack_rgb(info.format, 46, 47, 48),
+                    pack_rgb(info.format, 62, 64, 66),
+                    pack_rgb(info.format, 75, 99, 115),
+                    pack_rgb(info.format, 181, 185, 188),
                 ];
                 (s, c, r, ox, oy, pal)
             }
