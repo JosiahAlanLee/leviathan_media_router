@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
 mod block;
+mod browser;
 mod history;
 mod mixer;
 mod mouse;
@@ -41,6 +42,7 @@ enum Clip {
 pub struct Editor {
     history: History,
     mouse: mouse::Mouse,
+    files: browser::Files,
     rec: crate::recorder::Recorder,
     open: bool,
     follow: bool,
@@ -95,7 +97,7 @@ impl Editor {
     }
     #[cfg(feature = "workstation-release")]
     pub fn can_power_off(&self) -> bool {
-        !self.rec.active() && self.order.is_none() && self.tempo.is_none()
+        !self.browsing() && !self.rec.active() && self.order.is_none() && self.tempo.is_none()
     }
 
     pub fn visible(&self) -> bool {
@@ -109,6 +111,16 @@ impl Editor {
         c: &mut WorkstationConsole,
     ) -> bool {
         self.cancel_drag();
+        if self.browsing()
+            || (self.open
+                && key == Char(b'`')
+                && !self.rec.active()
+                && self.order.is_none()
+                && self.tempo.is_none())
+        {
+            self.file_input(key, d, vol, c);
+            return true;
+        }
         if self.rec.active() {
             if key == Escape {
                 self.rec = Default::default();
@@ -467,6 +479,10 @@ impl Editor {
 
     pub fn draw(&mut self, c: &mut WorkstationConsole, d: &Dsp, timing: AudioTiming) {
         c.ui_dirty = false;
+        if self.browsing() {
+            self.files.draw(c);
+            return;
+        }
         for row in 0..c.rows {
             c.fill_row_bg(row, COL_BG_DARK);
         }
@@ -776,9 +792,8 @@ impl Editor {
                 self.lane,
                 lane.level_millis / 10
             );
-            if c.pointer.is_some() {
-                text!(22, 93, grey, dark, "Drag / right erase");
-            }
+            let (x, y) = browser::button(c);
+            text!(y, x, main, COL_BG_SELECT, " FILES ");
         }
         self.draw_mix(c, d);
         if selection.is_some() {

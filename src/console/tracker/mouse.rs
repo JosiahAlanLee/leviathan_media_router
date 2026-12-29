@@ -61,12 +61,23 @@ impl Editor {
             return;
         }
         let press = prev == 0 && buttons != 0;
+        if self.browsing() {
+            if press && left {
+                self.files.click(x, y, c);
+            }
+            return;
+        }
         if press {
             self.cancel_drag();
             self.confirm = None;
             self.msg = "";
             c.ui_dirty = true;
             if left {
+                let (bx, by) = browser::button(c);
+                if y == by && (bx..bx + 7).contains(&x) {
+                    self.files.pending = Some(Char(b'`'));
+                    return;
+                }
                 if (y == 1
                     && d.order().len() + 26 <= c.cols
                     && (c.cols - 17..c.cols - 7).contains(&x))

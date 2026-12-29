@@ -43,23 +43,8 @@ impl SessionVolume<'_> {
 
 // Only fixed tracker slots and recorder-generated take names are session files.
 fn project_path(path: &str) -> bool {
-    matches!(path, "/SCOREA.LVT" | "/SCOREB.LVT")
-        || matches!(
-            path.as_bytes(),
-            [
-                b'/',
-                b'T',
-                b'A',
-                b'K',
-                b'E',
-                b'0'..=b'9',
-                b'0'..=b'9',
-                b'.',
-                b'W',
-                b'A',
-                b'V'
-            ]
-        )
+    path.strip_prefix('/')
+        .is_some_and(leviathan_efi::fat_fs::tracker_file)
 }
 #[cfg(all(test, feature = "workstation-release"))]
 #[test]
@@ -68,12 +53,21 @@ fn restricted_disk() {
     let mut diag = Diagnostics::default();
     let mut turn = Turn::default();
     with_disk(None, &mut disk, false, &mut diag, &mut turn, |v| {
-        for path in ["/SCOREA.LVT", "/SCOREB.LVT", "/TAKE00.WAV", "/TAKE99.WAV"] {
+        for path in [
+            "/SCOREA.LVT",
+            "/SCOREB.LVT",
+            "/SONG09.LVT",
+            "/TAKE00.WAV",
+            "/TAKE99.WAV",
+        ] {
             v.write_file(path, b"x").unwrap();
             assert_eq!(v.read_file(path, &mut [0]), Ok(1));
             assert!(v.delete_path(path).is_err());
         }
         for path in [
+            "/SONG9.LVT",
+            "/SONGAA.LVT",
+            "/SONG01.LVT/..",
             "/LIVE.CFG",
             "/LEV0008.TXT",
             "/EFI/BOOT/BOOTX64.EFI",
@@ -83,6 +77,7 @@ fn restricted_disk() {
             assert!(v.write_file(path, b"x").is_err());
             assert!(v.read_file(path, &mut [0]).is_err());
         }
+        assert_eq!(v.tracker_files().unwrap().0.len(), 5);
         assert!(v.mkdir("/X").is_err());
         assert!(v
             .list_dir("/", &mut [FatDirEntry::empty(); MAX_DIR_ENTRIES])
@@ -99,6 +94,9 @@ impl FatVolume for SessionVolume<'_> {
     }
     fn volatile(&self) -> bool {
         self.disk.volatile()
+    }
+    fn tracker_files(&mut self) -> Result<(alloc::vec::Vec<FatDirEntry>, bool), FatFsError> {
+        self.access()?.tracker_files()
     }
     fn list_dir(
         &mut self,
@@ -636,7 +634,10 @@ pub(super) unsafe fn run(
                 tracker.suppress_pointer(left, right);
             }
         }
-        if let Some(key) = unsafe { poll_con_in_key(input) } {
+        if let Some(key) = tracker
+            .take_file_key()
+            .or_else(|| unsafe { poll_con_in_key(input) })
+        {
             tracker.cancel_drag();
             #[cfg(feature = "workstation-release")]
             {
@@ -694,6 +695,7 @@ pub(super) unsafe fn run(
                         if !RELEASE
                             && (hp || ch.eq_ignore_ascii_case(&b'k'))
                             && tracker.visible()
+                            && !tracker.browsing()
                             && !dsp.playing()
                             && hda.is_some() =>
                     'check: {
@@ -729,14 +731,14 @@ pub(super) unsafe fn run(
                         secondary_checks += u32::from(second);
                         tracker.cancel_confirmation();
                     }
-                    ConsoleKey::Char(b';') if tracker.visible() => {
+                    ConsoleKey::Char(b';') if tracker.visible() && !tracker.browsing() => {
                         gain = gain.saturating_sub(2);
                         last_level = gain;
                         level_changes += 1;
                         zero_mutes += u32::from(gain == 0);
                         tracker.cancel_confirmation();
                     }
-                    ConsoleKey::Char(b'\'') if tracker.visible() => {
+                    ConsoleKey::Char(b'\'') if tracker.visible() && !tracker.browsing() => {
                         gain = (gain + 2).min(100);
                         last_level = gain;
                         level_changes += 1;
@@ -841,14 +843,16 @@ pub(super) unsafe fn run(
         {
             if tracker.visible() {
                 tracker.draw(&mut console, &dsp, timing);
-                console.laptop_status(
-                    hda.is_some(),
-                    gain,
-                    muted,
-                    hp.then_some(second),
-                    check_start.is_some(),
-                    jack_open,
-                );
+                if !tracker.browsing() {
+                    console.laptop_status(
+                        hda.is_some(),
+                        gain,
+                        muted,
+                        hp.then_some(second),
+                        check_start.is_some(),
+                        jack_open,
+                    );
+                }
             } else {
                 console.hide_pointer();
                 #[cfg(not(feature = "workstation-release"))]

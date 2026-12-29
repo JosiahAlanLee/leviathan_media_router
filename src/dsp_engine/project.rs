@@ -158,16 +158,23 @@ impl BareMetalDspEngine {
     }
 
     pub(crate) fn save_tracker(&self, vol: &mut dyn FatVolume) -> Result<(), &'static str> {
-        let (seq, slot) = match latest(vol)? {
+        let (seq, slot) = match latest(vol, &FILES)? {
             Some((n, i, _)) => (n.checked_add(1).ok_or("Generation full")?, 1 - i),
             None => (1, 0),
         };
+        self.write_score(vol, FILES[slot], seq)
+    }
+    pub(crate) fn write_score(
+        &self,
+        vol: &mut dyn FatVolume,
+        path: &str,
+        seq: u32,
+    ) -> Result<(), &'static str> {
         let encoded = self.encode(seq);
-        vol.write_file(FILES[slot], &encoded)
-            .map_err(|_| "Write failed")?;
+        vol.write_file(path, &encoded).map_err(|_| "Write failed")?;
         let mut check = vec![0; MAX_FILE_READ_BYTES];
         let len = vol
-            .read_file(FILES[slot], &mut check)
+            .read_file(path, &mut check)
             .map_err(|_| "Readback failed")?;
         if check[..len] != encoded {
             return Err("Verification failed");
@@ -175,7 +182,14 @@ impl BareMetalDspEngine {
         Ok(())
     }
     pub(crate) fn load_tracker(&mut self, vol: &mut dyn FatVolume) -> Result<(), &'static str> {
-        let (_, _, mut new) = latest(vol)?.ok_or("No valid score")?;
+        self.load_slots(vol, &FILES)
+    }
+    pub(crate) fn load_slots(
+        &mut self,
+        vol: &mut dyn FatVolume,
+        paths: &[&str],
+    ) -> Result<(), &'static str> {
+        let (_, _, mut new) = latest(vol, paths)?.ok_or("No valid score")?;
         // Keep lifetime counters for remote monitoring.
         new.callbacks = self.callbacks;
         new.rendered_frames = self.rendered_frames;
@@ -193,10 +207,11 @@ impl BareMetalDspEngine {
 // structurally invalid newer generation leaves the other generation usable.
 fn latest(
     vol: &mut dyn FatVolume,
+    paths: &[&str],
 ) -> Result<Option<(u32, usize, BareMetalDspEngine)>, &'static str> {
     let mut best = None;
     let mut data = vec![0; MAX_FILE_READ_BYTES];
-    for (i, path) in FILES.iter().enumerate() {
+    for (i, path) in paths.iter().enumerate() {
         let len = match vol.read_file(path, &mut data) {
             Ok(n) => n,
             Err(FatFsError::NotFound) => continue,

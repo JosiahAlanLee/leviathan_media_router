@@ -119,6 +119,36 @@ impl FatDirEntry {
     }
 }
 
+pub fn tracker_file(name: &str) -> bool {
+    matches!(name, "SCOREA.LVT" | "SCOREB.LVT")
+        || matches!(
+            name.as_bytes(),
+            [
+                b'S',
+                b'O',
+                b'N',
+                b'G',
+                b'0'..=b'9',
+                b'0'..=b'9',
+                b'.',
+                b'L',
+                b'V',
+                b'T'
+            ] | [
+                b'T',
+                b'A',
+                b'K',
+                b'E',
+                b'0'..=b'9',
+                b'0'..=b'9',
+                b'.',
+                b'W',
+                b'A',
+                b'V'
+            ]
+        )
+}
+
 /// Abstract FAT32 / boot-partition filesystem interface shared by UEFI firmware
 /// (`UefiFatVolume`) and deterministic host / RAM fallback tests (`MemFatVolume`).
 pub trait FatVolume {
@@ -134,6 +164,22 @@ pub trait FatVolume {
         canonical_dir: &str,
         out: &mut [FatDirEntry; MAX_DIR_ENTRIES],
     ) -> Result<usize, FatFsError>;
+
+    /// Only expose recognized root entries, including on restricted workstations.
+    /// The flag indicates the root listing reached its limit and may be incomplete.
+    fn tracker_files(&mut self) -> Result<(Vec<FatDirEntry>, bool), FatFsError> {
+        let mut entries = [FatDirEntry::empty(); MAX_DIR_ENTRIES];
+        let n = self.list_dir("/", &mut entries)?;
+        let mut files = Vec::new();
+        for entry in &entries[..n] {
+            let name = entry.name().to_ascii_uppercase();
+            if !entry.is_dir && tracker_file(&name) {
+                files.push(FatDirEntry::new(&name, false, entry.size_bytes).unwrap());
+            }
+        }
+        files.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+        Ok((files, n >= MAX_DIR_ENTRIES))
+    }
 
     fn read_file(&mut self, canonical_path: &str, buf: &mut [u8]) -> Result<usize, FatFsError>;
 
