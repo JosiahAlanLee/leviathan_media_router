@@ -2,6 +2,7 @@
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
 mod block;
 mod history;
+mod mixer;
 mod mouse;
 mod roll;
 use super::*;
@@ -177,7 +178,7 @@ impl Editor {
         if self.follow
             && !matches!(
                 key,
-                F1 | F2 | F7 | Char(b'8') | Enter | Char(b' ' | b'i' | b'o')
+                F1 | F2 | F7 | Char(b'8') | Enter | Char(b' ' | b'i' | b'o' | b'<' | b'>')
             )
         {
             self.follow = false;
@@ -218,6 +219,10 @@ impl Editor {
                 F8 => "F8 again: erase this pattern",
                 _ => "F12 again: clear the entire grid and order",
             };
+            return true;
+        }
+        if matches!(key, Char(b'<' | b'>')) {
+            self.bump_gain(d, key == Char(b'>'));
             return true;
         }
         if self.roll_key(key, d) || self.block_key(key, d) {
@@ -629,6 +634,16 @@ impl Editor {
                     lane,
                     name
                 );
+                if width >= 11 {
+                    text!(
+                        3,
+                        col + width - 5,
+                        if lane == self.lane { gold } else { grey },
+                        dark,
+                        "{:3}%",
+                        st.level_millis / 10
+                    );
+                }
                 for r in 0..16 {
                     let n = p.lanes[lane][r];
                     let running = s.playing && s.active_pattern == self.pat && r == play;
@@ -750,39 +765,22 @@ impl Editor {
                 c.put_span_bg(22, col, width, COL_BG_SELECT);
                 c.put_str(22, col, width, name, main, COL_BG_SELECT);
             }
+            text!(22, 53, main, COL_BG_SELECT, "  <  ");
+            text!(22, 59, main, COL_BG_SELECT, "  >  ");
+            text!(
+                22,
+                65,
+                gold,
+                dark,
+                "GAIN {} {:3}%   Shift , / .",
+                self.lane,
+                lane.level_millis / 10
+            );
             if c.pointer.is_some() {
-                text!(
-                    22,
-                    53,
-                    grey,
-                    dark,
-                    "{}",
-                    if self.roll.is_some() {
-                        "Click write   Drag move   Right erase"
-                    } else {
-                        "Click select   Drag block   Right erase"
-                    }
-                );
+                text!(22, 93, grey, dark, "Drag / right erase");
             }
         }
-        text!(
-            23,
-            1,
-            accent,
-            dark,
-            "OCT {}    STEP {}    LANE {} / {}    ROW {:02}     CLIP {}     {}",
-            4 + self.octave,
-            [1, 2, 4, 8, 0][self.step],
-            self.lane,
-            lane.machine_slug,
-            self.row,
-            self.copied.map_or('-', |i| b"0123456789ABCDEF"[i] as char),
-            if self.roll.is_some() {
-                "4 WRITE PITCH    8 GRID"
-            } else {
-                "NOTES + HEX VELOCITY    * LOCK"
-            }
-        );
+        self.draw_mix(c, d);
         if selection.is_some() {
             text!(
                 25,

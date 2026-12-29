@@ -25,6 +25,7 @@ use crate::router::{
     MIN_BPM_TENTHS, PAN_MAX_MILLIS, PAN_MIN_MILLIS, SEND_MAX_MILLIS,
 };
 
+mod meter;
 mod project;
 
 /// Number of pre-allocated in-place patterns in the bare-metal boot score bank.
@@ -65,6 +66,7 @@ pub struct BareMetalDspEngine {
     rendered_frames: u64,
     non_silent_frames: u64,
     peak_abs_pcm: i16,
+    pub(crate) meter: meter::Meter,
 }
 
 impl core::fmt::Debug for BareMetalDspEngine {
@@ -174,6 +176,7 @@ impl BareMetalDspEngine {
             rendered_frames: 0,
             non_silent_frames: 0,
             peak_abs_pcm: 0,
+            meter: Default::default(),
         }
     }
 
@@ -338,6 +341,9 @@ impl BareMetalDspEngine {
             }
         }
 
+        let peaks = self.rack.master_peaks();
+        self.meter.push(peaks);
+        self.rack.clear_master_peaks();
         self.callbacks = self.callbacks.saturating_add(1).min(MAX_VALUE);
         if let Some(dur_us) = render_elapsed_us {
             self.record_quantum_duration_us(dur_us);
@@ -991,3 +997,6 @@ mod tests {
         assert_eq!(engine.callbacks(), 1);
     }
 }
+
+#[cfg(test)]
+mod headroom;

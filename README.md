@@ -120,6 +120,7 @@ The launcher boots without networking and creates a persistent `workstation.img`
 | I / O | Slow down / speed up by 1 BPM, including during playback |
 | Enter | Type 20–300 BPM with up to one decimal place. Enter applies, Escape cancels, Backspace corrects and Delete clears the entry. F2 saves tempo with the score. |
 | Delete / Backspace | Clear cell / clear and advance |
+| `<` / `>` (Shift+comma / Shift+period) | Lower / raise the selected lane by 5 percentage points, from 0 to 125%. The arrow buttons beside Redo do the same. |
 | Tab, minus / equals | Select and decrease / increase velocity, gate, chance, sound lock, swing, playback rate or lane level |
 | [ and ], 9 | Select a named sound parameter, clear that lock on this step. Gold asterisks mark locked notes. Velocities display in hex. |
 | Space, F5, F6, F7 | Pause/resume, loop pattern, follow and play order once, mute lane |
@@ -143,6 +144,10 @@ The launcher boots without networking and creates a persistent `workstation.img`
 Each note move is one undo step. A move to another occupied step is refused. Release outside the roll to cancel. Clicking a different pitch in the same step replaces its pitch and preserves the other fields. Grey notes are references to other lanes.
 
 The workstation accepts UEFI Simple Pointer input. For an unclaimed HID boot mouse it can also request interrupt reports via firmware USB I/O. It leaves bound devices alone and cancels its subscription on shutdown. Attach peripherals before boot and leave them connected for the session. Hot-plug, absolute tablets, wheel input and extra buttons are outside this implementation.
+
+**Mix levels.** Use Left/Right in the tracker or Page Up/Down in the piano roll to select a lane. The gain controls affect that lane across the score, support A/F undo and redo, and save with F2. The monitor keys only affect headphone playback.
+
+The L/R meters show sample peaks after limiting and before monitor attenuation. They hold for 167 ms and fall about 30 dB per second. Red CLIP means that side crossed full scale **before** limiting within the last 1.5 seconds of rendered audio. Reduce lane gains to leave headroom. A clean meter cannot rule out drive inside a voice or distortion downstream. The kick deliberately saturates its oscillator before the lane fader.
 
 **Piano roll.** Press 8, aim with the arrows and press 4 to place a note. Each of the 16 columns is one tracker step. A lane holds one note per step. Replacing pitch keeps velocity, gate, probability and locks. The gold key marks the cursor, bar width shows gate, thin grey lines show other lanes and green marks playback. The keyboard note keys, Tab and field adjustments, transport, save/load and A/F history work in either view. Use 8 to change patterns in the grid. Starting a block or pasting a block brings up the grid so all affected lanes are visible. Switching views ends a selection and keeps the clipboard.
 
