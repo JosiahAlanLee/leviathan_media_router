@@ -145,11 +145,28 @@ Each note move is one undo step. A move to another occupied step is refused. Rel
 
 The workstation accepts UEFI Simple Pointer input. For an unclaimed HID boot mouse it can also request interrupt reports via firmware USB I/O. It leaves bound devices alone and cancels its subscription on shutdown. Attach peripherals before boot and leave them connected for the session. Hot-plug, absolute tablets, wheel input and extra buttons are outside this implementation.
 
-**Instruments.** Click a tracker lane header, or use **INSTRUMENTS** or **?** in either editor. Pick a lane on the left and a machine by name. The star marks the current patch. Select **Apply** to load calibrated defaults for this lane across all patterns. **Cancel** or Esc discards the pending choice. The same machine retains its existing patch. Notes, parameter locks and mixer settings remain in place. Locks use the new machine’s parameter meanings. A/F undo and redo the full patch change. F2 saves the assignment with the score after closing the picker.
+**Instruments.** Click a tracker lane header, or use **INSTRUMENTS** or **?** in either editor. Pick a lane on the left and a machine by name. The star marks the current patch. New instruments start with calibrated defaults. **Apply** commits the patch to this lane across all patterns. **Cancel** or Esc discards the pending choice. The same machine retains its existing patch. Notes, parameter locks and mixer settings remain in place. Locks use the new machine’s parameter meanings. A/F undo and redo the full patch change. F2 saves the assignment with the score after closing the picker.
 
-Use 0–7 for lanes, arrows or Home/End to select, Page Up/Down on compact displays, and Enter to apply. The normal 116×40 view shows all 38 machines and eight parameter values. Selection is silent until applied. OtisKit has no loaded kit, and external sample memory is unavailable. Run `ALL_MACHINES=1 bash scripts/test_tracker_instruments.sh` after building l14-sse2 to check assignments in QEMU.
+Use 0–7 for lanes, arrows or Home/End to select, Page Up/Down on compact displays, and Enter to apply. The normal 116×40 view shows all 38 machines and eight parameter values. Selecting a machine alone leaves the current sound unchanged. OtisKit has no loaded kit, and external sample memory is unavailable. Run `ALL_MACHINES=1 bash scripts/test_tracker_instruments.sh` after building l14-sse2 to check assignments in QEMU.
+
+**Synth controls.** Click or drag any of the eight sliders. Use the minus and plus ends for 1% steps or right-click to reset a parameter to its factory value. Compact displays use **Controls** or Tab to switch panels. Space starts or pauses the transport. Changes preview during playback at the existing monitor level. Step locks still override patch values, and some machines leave auxiliary slots unused.
+
+**Apply** groups the edits into one undo step. **Revert** (Backspace) restores the assigned sound and keeps the picker open. **Cancel** (Esc) restores it and closes the picker. Apply or revert before switching lanes or machines. Use F2 after closing the picker to save the project.
 
 **Editor colors.** The tracker, piano roll and file manager share a CrunchBang-inspired charcoal theme. Slate blue marks the selection. Sand marks the active corner of a block, the pitch cursor and parameter locks. The piano roll draws the current lane in pale blue and other lanes as thin gray lines. Sage follows playback and lights the stereo meters. Amber and red mark high levels and clipping.
+
+**Graphical mixer.** Click **MIXER** or press **!** from the tracker or piano roll. Each strip controls one lane across every pattern. Drag the vertical fader for 0–125% gain and the horizontal sliders for stereo pan, Delay and Space FX sends. Space FX feeds the shared Spoon Bender return. A zero send removes that lane’s additional contribution. Mute preserves the settings. Right-click a control to center pan, clear a send or restore 100% gain. The green tick marks unity. The stereo peaks and clip lights show the master output.
+
+Use 0–7 or Left/Right to select a strip, Tab to cycle controls, Up/Down for 1% steps, M to mute and Space to play or pause. Each drag is one undo step. A/F undo and redo. Changes take effect immediately. Stop playback and wait for tails before Save (F2). Back or Esc returns to the previous view. Run `bash scripts/test_graphical_mixer.sh` after the l14-sse2 build on a KVM host to test live playback, USB mouse input and project recall.
+
+**FX rack.** Open MIXER and click **FX RACK** or press X. Select a lane across the top. Drag sliders, click a mode to cycle it, or right-click to reset a control. Use ON/BYPASS to switch a module without losing its settings. Tab selects a control, Up/Down adjust it, B toggles its module and Esc returns to the mixer.
+
+- Delay offers Slapback (17/21 ms) and Ping-Pong (125/167 ms). All lanes sets the baseline send. Lane send adds to it. Changing modes clears the delay tail.
+- Space feeds Spoon Bender with ±200 Hz shift, feedback and decay. Raise Lane send to hear it. Both lane sends are shared with the mixer. Bypassing either bus stops new input and lets existing tails fade.
+- Master EQ adjusts 120 Hz, 500 Hz, 2.2 kHz and 6.5 kHz by up to ±12 dB.
+- Master Drive offers Tape, Tube, Diode, Fold and Crush. Raise Wet mix from zero to hear the effect. Watch the stereo clip indicators while adding gain.
+
+Save with playback stopped. This build loads existing LVT1 scores. Nondefault global rack settings add a 31-byte FX01 extension covered by the score CRC. Older builds cannot read those scores and may fall back to an earlier save. Keep a separate copy if switching versions. Run `bash scripts/test_fx_rack.sh` after the l14-sse2 build to exercise the rack in QEMU/KVM.
 
 **Mix levels.** Use Left/Right in the tracker or Page Up/Down in the piano roll to select a lane. The gain controls affect that lane across the score, support A/F undo and redo, and save with F2. The monitor keys only affect headphone playback.
 

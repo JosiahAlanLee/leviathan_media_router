@@ -30,6 +30,10 @@ impl Editor {
 
     pub fn cancel_drag(&mut self) {
         self.mouse.drag = None;
+        self.desk.drag = None;
+        if let Some(p) = &mut self.picker {
+            p.drag = None;
+        }
     }
 
     /// Relative motion and current button levels from a successful firmware poll.
@@ -61,10 +65,12 @@ impl Editor {
             return;
         }
         let press = prev == 0 && buttons != 0;
+        if self.desk.open {
+            self.desk_pointer(c, d, x, y, press, left);
+            return;
+        }
         if self.picker.is_some() {
-            if press && left {
-                self.instrument_click(c, d, x, y);
-            }
+            self.instrument_pointer(c, d, press, left, x, y);
             return;
         }
         if self.browsing() {
@@ -79,6 +85,11 @@ impl Editor {
             self.msg = "";
             c.ui_dirty = true;
             if left {
+                let (mx, my) = desk::button(c);
+                if y == my && (mx..mx + 7).contains(&x) {
+                    self.show_desk(c);
+                    return;
+                }
                 let (ix, iy) = instruments::button(c);
                 if y == iy && (ix..ix + instruments::LABEL.len()).contains(&x) {
                     self.open_instruments(c, d, self.lane);

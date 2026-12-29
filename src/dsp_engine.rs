@@ -25,6 +25,7 @@ use crate::router::{
     MIN_BPM_TENTHS, PAN_MAX_MILLIS, PAN_MIN_MILLIS, SEND_MAX_MILLIS,
 };
 
+pub(crate) mod fx;
 mod meter;
 mod project;
 
@@ -48,6 +49,7 @@ pub struct BareMetalDspEngine {
     pub(crate) player: SongPlayer,
     pub(crate) patterns: Box<[Pattern; BOOT_PATTERN_COUNT]>,
     rack: Box<SynthRack>,
+    pub(crate) fx: fx::Settings,
     channels: [LaneChannel; NUM_LANES],
     /// Exact integer milli-units `[level, pan, delay_send, fx_send]` per lane for
     /// drift-free `TCP :9480` inspection and mutation.
@@ -160,6 +162,7 @@ impl BareMetalDspEngine {
             player,
             patterns,
             rack,
+            fx: Default::default(),
             channels,
             channel_millis,
             audible_mask: ALL_LANES_AUDIBLE,
@@ -280,7 +283,7 @@ impl BareMetalDspEngine {
         }
         self.channels[lane] = candidate;
         self.channel_millis[lane] = next_millis;
-        self.rack.set_lane_channels(self.channels);
+        self.sync_fx_channels();
         true
     }
 

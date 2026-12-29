@@ -68,6 +68,8 @@ pub(super) enum Value {
     Timing(PlaybackRate, f32),
     Patch(leviathan_dsp::LanePatch),
     Level(i32),
+    Fx(crate::dsp_engine::fx::Settings),
+    Mix(desk::Control, i32),
     Audible(bool),
     Tempo(u32),
     Order(Vec<u8>),
@@ -96,6 +98,8 @@ impl Value {
             Self::Note(n) => *n != pat.lanes[l][r],
             Self::Timing(rate, swing) => *rate != pat.rate || *swing != pat.swing,
             Self::Patch(patch) => *patch != d.lane_patch(l),
+            Self::Fx(v) => *v != d.fx,
+            Self::Mix(field, v) => *v != field.get(d.lane_snapshot(l).unwrap()),
             Self::Level(v) => *v != d.lane_snapshot(l).unwrap().level_millis,
             Self::Audible(v) => *v != (d.audible_mask() & (1 << l) != 0),
             Self::Tempo(v) => *v != d.bpm_tenths(),
@@ -128,6 +132,16 @@ impl Value {
                 let current = d.lane_patch(l);
                 d.replace_lane_patch(l, *patch);
                 *patch = current;
+            }
+            Self::Fx(v) => {
+                let old = d.fx;
+                d.set_fx(*v);
+                *v = old;
+            }
+            Self::Mix(field, v) => {
+                let current = field.get(d.lane_snapshot(l).unwrap());
+                field.set(d, l, *v);
+                *v = current;
             }
             Self::Level(v) => {
                 let old = d.lane_snapshot(l).unwrap().level_millis;
@@ -308,6 +322,262 @@ mod tests {
                 self.press(&[key]);
             }
         }
+    }
+
+    #[test]
+    fn mixer_gestures_are_lane_local_and_undoable() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        let snapshot = |s: &Session, l| s.dsp.lane_snapshot(l).unwrap();
+        let untouched = snapshot(&s, 1);
+        let original = snapshot(&s, 0);
+        s.click(84, 22);
+        assert!(s.editor.desk.open);
+        s.point(8, 33, true, false);
+        s.point(22, 27, true, false);
+        s.point(62, 4, true, false);
+        s.point(62, 4, false, false);
+        assert_eq!(snapshot(&s, 0).level_millis, 1250);
+        assert_eq!(snapshot(&s, 1), untouched);
+        assert_eq!(s.editor.history.counts(), (1, 0));
+        s.press(&[UNDO]);
+        assert_eq!(snapshot(&s, 0), original);
+        s.press(&[REDO]);
+        s.click(2, 6);
+        s.click(14, 9);
+        s.click(8, 12);
+        s.click(8, 34);
+        let edited = snapshot(&s, 0);
+        assert_eq!(
+            (
+                edited.pan_millis,
+                edited.delay_send_millis,
+                edited.fx_send_millis,
+                edited.audible
+            ),
+            (-1000, 1000, 500, false)
+        );
+        s.press(&[UNDO; 5]);
+        assert_eq!(snapshot(&s, 0), original);
+        s.press(&[REDO; 5]);
+        assert_eq!(snapshot(&s, 0), edited);
+        for row in [6, 9, 12, 22] {
+            s.point(8, row, false, true);
+            s.point(8, row, false, false);
+        }
+        let reset = snapshot(&s, 0);
+        assert_eq!(
+            (
+                reset.level_millis,
+                reset.pan_millis,
+                reset.delay_send_millis,
+                reset.fx_send_millis
+            ),
+            (1000, 0, 0, 0)
+        );
+        assert!(!reset.audible);
+        assert_eq!(snapshot(&s, 1), untouched);
+    }
+
+    #[test]
+    fn mixer_compact_all_strips_and_roll_return() {
+        let mut s = Session::new();
+        s.console.cols = 64;
+        s.console.rows = 22;
+        s.press(&[Char(b'8')]);
+        s.click(16, 0);
+        for lane in 0..8 {
+            let x = 8 * lane;
+            s.click(x + 6, 5);
+            s.click(x + 3, 7);
+            s.click(x + 6, 9);
+            s.click(x + 3, 17);
+            s.click(x + 3, 18);
+            let st = s.dsp.lane_snapshot(lane).unwrap();
+            assert_eq!(
+                (
+                    st.pan_millis,
+                    st.delay_send_millis,
+                    st.fx_send_millis,
+                    st.level_millis,
+                    st.audible
+                ),
+                (1000, 500, 1000, 0, false)
+            );
+        }
+        s.editor
+            .draw(&mut s.console, &s.dsp, AudioTiming::default());
+        s.press(&[Up, Tab, Down, Char(b'm'), Escape]);
+        assert!(!s.editor.browsing());
+        assert!(s.editor.roll.is_some());
+        let last = s.dsp.lane_snapshot(7).unwrap();
+        assert_eq!(
+            (last.level_millis, last.pan_millis, last.audible),
+            (10, 990, true)
+        );
+    }
+
+    #[test]
+    fn rack_drag_history_bypass_and_mixer_sends() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        s.press(&[Char(b'!')]);
+        s.click(44, 1);
+        assert!(s.editor.desk.rack);
+        let old = s.dsp.fx;
+        s.point(16, 23, true, false);
+        s.point(110, 34, true, false);
+        s.point(110, 34, false, false);
+        assert_eq!(s.dsp.fx.values[5], 12);
+        s.click(16, 1);
+        assert_eq!(s.dsp.fx, old);
+        s.click(24, 1);
+        assert_eq!(s.dsp.fx.values[5], 12);
+        s.click(51, 21);
+        assert!(!s.dsp.fx.on(2));
+        assert_eq!(s.dsp.fx.values[5], 12);
+        s.click(47, 14);
+        s.click(51, 6);
+        assert!(!s.dsp.fx.on(0));
+        assert_eq!(s.dsp.lane_snapshot(0).unwrap().delay_send_millis, 1000);
+        s.click(44, 1);
+        assert!(!s.editor.desk.rack);
+        s.click(2, 9);
+        assert_eq!(s.dsp.lane_snapshot(0).unwrap().delay_send_millis, 0);
+    }
+    #[test]
+    fn rack_modules_change_rendered_audio() {
+        for (x, y) in [(30, 11), (98, 8), (43, 23), (95, 32)] {
+            let mut s = Session::new();
+            let mut reference = Session::new();
+            s.console.cols = 116;
+            s.console.rows = 40;
+            s.press(&[Char(b'!'), Char(b'x')]);
+            s.click(x, y);
+            if y == 32 {
+                s.click(92, 26);
+            }
+            s.dsp.set_playing(true);
+            reference.dsp.set_playing(true);
+            let mut a = [[0; 2]; crate::hda::HDA_QUANTUM_FRAMES];
+            let mut b = a;
+            assert!(
+                (0..256).any(|_| {
+                    s.dsp.render_quantum(None, &mut a, None);
+                    reference.dsp.render_quantum(None, &mut b, None);
+                    a != b
+                }),
+                "rack {x},{y}"
+            );
+        }
+    }
+    #[test]
+    fn mixer_send_changes_rendered_audio() {
+        for row in [9, 12] {
+            let mut s = Session::new();
+            let mut reference = Session::new();
+            s.console.cols = 116;
+            s.console.rows = 40;
+            s.press(&[Char(b'!')]);
+            s.click(14, row);
+            s.dsp.set_playing(true);
+            reference.dsp.set_playing(true);
+            let mut a = [[0; 2]; crate::hda::HDA_QUANTUM_FRAMES];
+            let mut b = a;
+            let mut changed = false;
+            for _ in 0..256 {
+                s.dsp.render_quantum(None, &mut a, None);
+                reference.dsp.render_quantum(None, &mut b, None);
+                if a != b {
+                    changed = true;
+                    break;
+                }
+            }
+            assert!(changed, "No audible DSP change for send row {row}");
+        }
+    }
+
+    #[test]
+    fn sliders_capture_drag_and_commit_one_exact_patch() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        let mut old = s.dsp.lane_patch(0);
+        old.params[2] = 0.123456;
+        s.dsp.replace_lane_patch(0, old);
+        let pattern = PatternData::capture(&s.dsp.patterns[0]);
+        s.click(5, 3);
+        s.point(19, 27, true, false);
+        assert_eq!(s.dsp.lane_patch(0).params[0], 0.);
+        s.point(101, 30, true, false);
+        s.point(101, 30, false, false);
+        assert_eq!(s.dsp.lane_patch(0).params[0], 1.);
+        assert_eq!(s.dsp.lane_patch(0).params[7], old.params[7]);
+        s.click(42, 27);
+        let edited = s.dsp.lane_patch(0);
+        assert_eq!(edited.params[1], 0.34);
+        assert_eq!(edited.params[2], old.params[2]);
+        s.press(&[Down, Char(b'6')]);
+        s.click(108, 36);
+        assert_eq!(s.editor.history.counts(), (1, 0));
+        assert_eq!(s.dsp.lane_patch(0), edited);
+        s.press(&[UNDO]);
+        assert_eq!(s.dsp.lane_patch(0), old);
+        s.press(&[REDO]);
+        assert_eq!(s.dsp.lane_patch(0), edited);
+        assert!(pattern.matches(&s.dsp.patterns[0]));
+    }
+
+    #[test]
+    fn compact_preview_reset_revert_and_cancel() {
+        let mut s = Session::new();
+        s.console.cols = 64;
+        s.console.rows = 22;
+        let old = s.dsp.lane_patch(0);
+        s.press(&[Char(b'?'), End]);
+        s.click(60, 2);
+        s.editor
+            .draw(&mut s.console, &s.dsp, AudioTiming::default());
+        s.click(60, 12);
+        assert_eq!(s.dsp.lane_patch(0).params[7], 1.);
+        s.point(60, 12, false, true);
+        s.point(60, 12, false, false);
+        assert_eq!(
+            s.dsp.lane_patch(0),
+            leviathan_dsp::LanePatch::for_machine_with_calibration(MACHINE_SPECS[37].kind)
+        );
+        s.click(6, 18);
+        assert_eq!(s.dsp.lane_patch(0), old);
+        s.click(19, 6);
+        s.press(&[Escape]);
+        assert_eq!(s.dsp.lane_patch(0), old);
+        assert_eq!(s.editor.history.counts(), (0, 0));
+    }
+
+    #[test]
+    fn live_control_changes_pcm_before_apply() {
+        let mut s = Session::new();
+        let mut reference = Session::new();
+        s.dsp.set_playing(false);
+        reference.dsp.set_playing(false);
+        s.console.cols = 116;
+        s.console.rows = 40;
+        let old = s.dsp.lane_patch(0);
+        s.press(&[Char(b'?'), Char(b' ')]);
+        reference.dsp.set_playing(true);
+        s.click(62, 27);
+        let mut a = [[0; 2]; crate::hda::HDA_QUANTUM_FRAMES];
+        let mut b = a;
+        for _ in 0..8 {
+            s.dsp.render_quantum(None, &mut a, None);
+            reference.dsp.render_quantum(None, &mut b, None);
+        }
+        assert_ne!(a, b);
+        s.press(&[Escape]);
+        assert_eq!(s.dsp.lane_patch(0), old);
+        assert!(s.dsp.playing());
     }
 
     #[test]
