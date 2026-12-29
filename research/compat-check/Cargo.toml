@@ -1,0 +1,22 @@
+[package]
+name = "fitcheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+leviathan-efi = { path = "../..", default-features = false }
+rnet-efi = { path = "../../../arr_net/crates/rnet-efi" }
+
+[profile.release]
+panic = "abort"
+overflow-checks = true
+lto = true
+opt-level = "s"
+strip = true
+
+[[bin]]
+name = "fitcheck"
+path = "src/main.rs"
+test = false
+bench = false
