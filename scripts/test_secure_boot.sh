@@ -6,6 +6,11 @@ umask 077
 cd "$(dirname "$0")/.."
 repo=$PWD
 profile=${1:-l14-sse2}
+suite=${2:-standard}
+case "$profile/$suite" in
+  */standard|workstation-release/visual|workstation-release/audio|workstation-release/both) ;;
+  *) echo "Expected workstation-release [standard|visual|audio|both]" >&2; exit 2 ;;
+esac
 case "$profile" in
   l14-sse2) cd target/uefi/private ;;
   workstation-release) cd target/uefi/private-workstation-release ;;
@@ -54,6 +59,8 @@ Path('modified.efi').write_bytes(data.replace(marker, b'USB TRACKER READX'))
 PY
 modes=(signed unsigned modified)
 if [[ "$profile" == workstation-release ]]; then modes+=(mouse roll blocks unsupported cutout nocodec stall); fi
+# Each split run independently proves that firmware rejects invalid images.
+if [[ $suite != standard ]]; then modes=(unsigned modified); fi
 for mode in "${modes[@]}"; do
     controller=intel-hda
     if [[ $mode == unsupported ]]; then controller=ich9-intel-hda; fi
@@ -79,7 +86,7 @@ for mode in "${modes[@]}"; do
           echo "info registers"
           echo "info mem"
       fi
-      echo "screendump $mode.ppm"
+      if [[ $suite == standard ]]; then echo "screendump $mode.ppm"; fi
       sleep .5
       if [[ $mode == mouse ]]; then
           # Relative USB reports, one logical pixel per OVMF mouse count.
@@ -365,3 +372,30 @@ PY
     fi
     echo "PASS $mode"
 done
+
+if [[ $suite != standard ]]; then
+    export SECURE_CODE="$code"
+    SIGNED_SHA256=$(awk '$2=="signed.img"{print $1}' ../SHA256SUMS)
+    export SIGNED_SHA256
+    echo "Signed disk $SIGNED_SHA256"
+    passes=("$suite")
+    if [[ $suite == both ]]; then passes=(visual audio); fi
+    for pass in "${passes[@]}"; do
+        mkdir "$run/$pass"
+        tests=(graphical_mixer fx_rack)
+        if [[ $pass == visual ]]; then tests+=(tracker_browser tracker_instruments); fi
+        for test in "${tests[@]}"; do
+            bash "$repo/scripts/test_$test.sh" "$pass" "$run" 2>&1 | tee "$run/$pass/$test.log"
+            echo "PASS $pass $test"
+        done
+    done
+    if [[ $suite == both ]]; then
+        for scenario in mixer fx; do
+            for file in SCOREA.lvt SCOREB.lvt; do
+                cmp "visual/$scenario/$file" "audio/$scenario/$file"
+            done
+            grep -v '^screendump ' "visual/$scenario/commands.log" | cmp - "audio/$scenario/commands.log"
+            echo "PASS identical inputs and saved scores for $scenario"
+        done
+    fi
+fi
