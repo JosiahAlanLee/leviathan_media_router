@@ -16,11 +16,11 @@ impl Editor {
         if row == 2 && (self.tempo.is_some() || self.order.is_some() || self.rec.active()) {
             return;
         }
-        c.fill_row_bg(row, COL_BG_PANEL);
+        c.fill_row_bg(row, SIDE);
         let mut line = StackStr::<64>::new();
         let width = (c.cols.saturating_sub(32) / 2).clamp(6, 22);
-        let bg = COL_BG_PANEL;
-        c.put_str(row, 1, 3, "MIX", COL_FG_ACCENT, bg);
+        let bg = SIDE;
+        c.put_str(row, 1, 3, "MIX", ICE, bg);
         for ch in 0..2 {
             let x = 5 + ch * (width + 13);
             let (db, clip) = d.meter.reading(ch);
@@ -36,13 +36,13 @@ impl Editor {
                 let threshold = -40 + ((i * 39) / (width - 1)) as i32;
                 let lit = db.is_some_and(|v| v >= threshold);
                 let color = if !lit {
-                    COL_BG_HEADER
+                    BLACK
                 } else if threshold >= -3 {
                     COL_FG_ERR
                 } else if threshold >= -9 {
                     COL_FG_WARN
                 } else {
-                    COL_FG_OK
+                    SAGE
                 };
                 c.put_span_bg(row, x + 2 + i, 1, color);
             }
@@ -58,7 +58,7 @@ impl Editor {
                 x + width + 7,
                 4,
                 if clip { "CLIP" } else { "dBFS" },
-                if clip { COL_FG_PRIMARY } else { COL_FG_MUTED },
+                if clip { COL_FG_PRIMARY } else { DIM },
                 if clip { COL_FG_ERR } else { bg },
             );
         }
@@ -74,7 +74,7 @@ impl Editor {
             self.copied.map_or('-', |i| b"0123456789ABCDEF"[i] as char)
         );
         if c.cols >= x + line.as_str().len() {
-            c.put_str(row, x, 64, line.as_str(), COL_FG_ACCENT, bg);
+            c.put_str(row, x, 64, line.as_str(), ICE, bg);
         }
     }
 }

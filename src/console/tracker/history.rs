@@ -532,7 +532,7 @@ mod tests {
             let grid = &s.console.grid.back;
             assert_eq!(grid[13][7].ch, 0x88);
             assert_eq!(grid[11][7].ch, 0x8a);
-            assert_eq!(grid[3][6].bg, COL_FG_OK);
+            assert_eq!(grid[3][6].bg, SAGE);
         }
         s.press(&[Char(b'8')]);
         assert!(s.dsp.playing());
@@ -577,6 +577,24 @@ mod tests {
         assert!(!s.dsp.patterns[1].lanes[1][1].active);
         s.press(&[REDO, REDO, REDO]);
         assert_eq!(s.dsp.patterns[1].lanes[1][1], NoteCell { midi: 71, ..n });
+    }
+
+    #[test]
+    fn graphite_block_keeps_cursor_distinct_from_selection() {
+        let mut s = Session::new();
+        s.press(&[F12, F12, Char(b'1'), Down, Right]);
+        for cols in [64, 100, 116] {
+            s.console.cols = cols;
+            s.editor
+                .draw(&mut s.console, &s.dsp, AudioTiming::default());
+            let grid = &s.console.grid.back;
+            let lane = 4 + grid_width(cols);
+            assert_eq!(grid[4][4].bg, SELECT);
+            assert_eq!(grid[4][4].fg, WHITE);
+            assert_eq!(grid[5][lane].bg, SAND);
+            assert_eq!(grid[5][lane].fg, BASE);
+            assert_eq!(grid[3][lane].bg, SELECT);
+        }
     }
 
     #[test]

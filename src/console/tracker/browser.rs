@@ -4,13 +4,6 @@ use super::*;
 use crate::fat_fs::FatFsError;
 use alloc::format;
 
-const BLACK: u8 = 10;
-const BASE: u8 = 11;
-const SIDE: u8 = 12;
-const BAR: u8 = 13;
-const SELECT: u8 = 14;
-const DIM: u8 = 15;
-const WHITE: u8 = COL_FG_PRIMARY;
 const FIRST: usize = 6;
 const PLACES: [&str; 4] = ["All files", "Recovery", "Snapshots", "Recordings"];
 

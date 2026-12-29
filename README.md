@@ -145,6 +145,8 @@ Each note move is one undo step. A move to another occupied step is refused. Rel
 
 The workstation accepts UEFI Simple Pointer input. For an unclaimed HID boot mouse it can also request interrupt reports via firmware USB I/O. It leaves bound devices alone and cancels its subscription on shutdown. Attach peripherals before boot and leave them connected for the session. Hot-plug, absolute tablets, wheel input and extra buttons are outside this implementation.
 
+**Editor colors.** The tracker, piano roll and file manager share a CrunchBang-inspired charcoal theme. Slate blue marks the selection. Sand marks the active corner of a block, the pitch cursor and parameter locks. The piano roll draws the current lane in pale blue and other lanes as thin gray lines. Sage follows playback and lights the stereo meters. Amber and red mark high levels and clipping.
+
 **Mix levels.** Use Left/Right in the tracker or Page Up/Down in the piano roll to select a lane. The gain controls affect that lane across the score, support A/F undo and redo, and save with F2. The monitor keys only affect headphone playback.
 
 The L/R meters show sample peaks after limiting and before monitor attenuation. They hold for 167 ms and fall about 30 dB per second. Red CLIP means that side crossed full scale **before** limiting within the last 1.5 seconds of rendered audio. Reduce lane gains to leave headroom. A clean meter cannot rule out drive inside a voice or distortion downstream. The kick deliberately saturates its oscillator before the lane fader.

@@ -137,19 +137,19 @@ impl Roll {
         let lanes = &d.patterns[ed.pat].lanes;
         let width = width(c.cols);
         let mut label = StackStr::<32>::new();
-        let dark = COL_BG_DARK;
-        let gold = COL_FG_WARN;
+        let dark = BASE;
+        let gold = SAND;
         for t in 0..16 {
             let x = 6 + t * width;
             let live = playing == Some(t);
             let bg = if live {
-                COL_FG_OK
+                SAGE
             } else if t == ed.row {
                 gold
             } else if (t / 4) % 2 == 0 {
-                COL_BG_HEADER
+                graphite::BAR
             } else {
-                COL_BG_PANEL
+                SIDE
             };
             c.put_span_bg(3, x, width, bg);
             label.clear();
@@ -159,15 +159,11 @@ impl Roll {
                 x + usize::from(width > 2),
                 2,
                 label.as_str(),
-                if live || t == ed.row {
-                    dark
-                } else {
-                    COL_FG_PRIMARY
-                },
+                if live || t == ed.row { dark } else { WHITE },
                 bg,
             );
         }
-        c.put_str(3, 1, 4, "STEP", COL_FG_MUTED, dark);
+        c.put_str(3, 1, 4, "STEP", DIM, dark);
         for y in 0..16 {
             let pitch = self.low + 15 - y as u8;
             let key = pitch % 12;
@@ -176,9 +172,9 @@ impl Roll {
             let key_bg = if pitch == self.pitch {
                 gold
             } else if black {
-                COL_BG_HEADER
+                BLACK
             } else {
-                COL_FG_PRIMARY
+                DIM
             };
             label.clear();
             let _ = write!(
@@ -194,7 +190,7 @@ impl Roll {
                 4,
                 label.as_str(),
                 if black && pitch != self.pitch {
-                    COL_FG_PRIMARY
+                    WHITE
                 } else {
                     dark
                 },
@@ -206,11 +202,11 @@ impl Roll {
                 let live = playing == Some(t);
                 let cursor = t == ed.row && pitch == self.pitch;
                 let bg = if t == ed.row {
-                    COL_BG_SELECT
+                    SELECT
                 } else if black {
                     dark
                 } else {
-                    COL_BG_PANEL
+                    SIDE
                 };
                 let active = n.active && n.midi == pitch;
                 let ghost = !active && lanes.iter().any(|l| l[t].active && l[t].midi == pitch);
@@ -222,11 +218,11 @@ impl Roll {
                         (
                             RULE,
                             if live {
-                                COL_FG_OK
+                                SAGE
                             } else if t % 4 == 0 {
-                                COL_FG_MUTED
+                                DIM
                             } else {
-                                COL_BG_HEADER
+                                graphite::BAR
                             },
                         )
                     } else if active && count > 0 {
@@ -235,19 +231,19 @@ impl Roll {
                             if cursor {
                                 gold
                             } else if live {
-                                COL_FG_OK
+                                SAGE
                             } else if n.lock.mask != 0 {
-                                COL_FG_WARN
+                                SAND
                             } else {
-                                COL_FG_ACCENT
+                                ICE
                             },
                         )
                     } else if cursor {
                         (AIM, gold)
                     } else if ghost {
-                        (GHOST, COL_FG_MUTED)
+                        (GHOST, DIM)
                     } else {
-                        (b' ', COL_FG_PRIMARY)
+                        (b' ', WHITE)
                     };
                     if row < c.rows && x + i < c.cols {
                         c.grid.back[row][x + i] = Cell { ch, fg, bg };
@@ -257,7 +253,15 @@ impl Roll {
         }
         let side = 7 + 16 * width;
         if side + 10 <= c.cols {
-            c.put_str(3, side, 10, "LANES", COL_FG_MUTED, dark);
+            for row in 3..20 {
+                c.put_span_bg(
+                    row,
+                    side,
+                    c.cols - side,
+                    if row == 3 { graphite::BAR } else { SIDE },
+                );
+            }
+            c.put_str(3, side, 10, "LANES", WHITE, graphite::BAR);
             for l in 0..8 {
                 let lane = d.lane_snapshot(l).unwrap();
                 label.clear();
@@ -268,25 +272,28 @@ impl Roll {
                     MACHINE_SPECS[lane.machine_id].badge,
                     if lane.audible { " " } else { "M" }
                 );
+                if l == ed.lane {
+                    c.put_span_bg(4 + l, side, c.cols - side, SELECT);
+                }
                 c.put_str(
                     4 + l,
                     side,
                     10,
                     label.as_str(),
-                    if l == ed.lane { gold } else { COL_FG_PRIMARY },
-                    if l == ed.lane { COL_BG_SELECT } else { dark },
+                    if l == ed.lane { WHITE } else { DIM },
+                    if l == ed.lane { SELECT } else { SIDE },
                 );
             }
             for (i, (name, color)) in [
-                ("NOTE", COL_FG_ACCENT),
-                ("OTHER LANE", COL_FG_MUTED),
-                ("PLAYHEAD", COL_FG_OK),
+                ("NOTE", ICE),
+                ("OTHER LANE", DIM),
+                ("PLAYHEAD", SAGE),
                 ("AIM / LOCK", gold),
             ]
             .iter()
             .enumerate()
             {
-                c.put_str(14 + i, side, 10, name, *color, dark);
+                c.put_str(14 + i, side, 10, name, *color, SIDE);
             }
         }
     }
