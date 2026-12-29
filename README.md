@@ -159,6 +159,15 @@ Use 0–7 for lanes, arrows or Home/End to select, Page Up/Down on compact displ
 
 Use 0–7 or Left/Right to select a strip, Tab to cycle controls, Up/Down for 1% steps, M to mute and Space to play or pause. Each drag is one undo step. A/F undo and redo. Changes take effect immediately. Stop playback and wait for tails before Save (F2). Back or Esc returns to the previous view. Run `bash scripts/test_graphical_mixer.sh` after the l14-sse2 build on a KVM host to test live playback, USB mouse input and project recall.
 
+**FX rack.** Open MIXER and click **FX RACK** or press X. Select a lane across the top. Drag sliders, click a mode to cycle it, or right-click to reset a control. Use ON/BYPASS to switch a module without losing its settings. Tab selects a control, Up/Down adjust it, B toggles its module and Esc returns to the mixer.
+
+- Delay offers Slapback (17/21 ms) and Ping-Pong (125/167 ms). All lanes sets the baseline send. Lane send adds to it. Changing modes clears the delay tail.
+- Space feeds Spoon Bender with ±200 Hz shift, feedback and decay. Raise Lane send to hear it. Both lane sends are shared with the mixer. Bypassing either bus stops new input and lets existing tails fade.
+- Master EQ adjusts 120 Hz, 500 Hz, 2.2 kHz and 6.5 kHz by up to ±12 dB.
+- Master Drive offers Tape, Tube, Diode, Fold and Crush. Raise Wet mix from zero to hear the effect. Watch the stereo clip indicators while adding gain.
+
+Save with playback stopped. This build loads existing LVT1 scores. Nondefault global rack settings add a 31-byte FX01 extension covered by the score CRC. Older builds cannot read those scores and may fall back to an earlier save. Keep a separate copy if switching versions. Run `bash scripts/test_fx_rack.sh` after the l14-sse2 build to exercise the rack in QEMU/KVM.
+
 **Mix levels.** Use Left/Right in the tracker or Page Up/Down in the piano roll to select a lane. The gain controls affect that lane across the score, support A/F undo and redo, and save with F2. The monitor keys only affect headphone playback.
 
 The L/R meters show sample peaks after limiting and before monitor attenuation. They hold for 167 ms and fall about 30 dB per second. Red CLIP means that side crossed full scale **before** limiting within the last 1.5 seconds of rendered audio. Reduce lane gains to leave headroom. A clean meter cannot rule out drive inside a voice or distortion downstream. The kick deliberately saturates its oscillator before the lane fader.

@@ -3,6 +3,7 @@
 mod block;
 mod browser;
 mod desk;
+mod fx;
 mod history;
 mod instruments;
 mod mixer;
