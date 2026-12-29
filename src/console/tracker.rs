@@ -2,6 +2,8 @@
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
 mod block;
 mod history;
+mod mouse;
+mod roll;
 use super::*;
 use crate::dsp_engine::{BareMetalDspEngine as Dsp, BOOT_PATTERN_COUNT};
 use crate::router::{parse_bpm_tenths, PatternLaunchMode, MAX_BPM_TENTHS, MIN_BPM_TENTHS};
@@ -9,6 +11,7 @@ use alloc::vec::Vec;
 use history::{History, PatternData, Value};
 use leviathan_core::{AutomationRow, NoteCell, PlaybackRate, MAX_CHAIN_ENTRIES};
 use leviathan_dsp::MACHINE_SPECS;
+pub(super) use roll::glyph as roll_glyph;
 use ConsoleKey::*;
 
 const NOTES: &[u8] = b"zsxdcvgbhnjmq2w3er5t6y7u";
@@ -36,6 +39,7 @@ enum Clip {
 #[derive(Debug, Default)]
 pub struct Editor {
     history: History,
+    mouse: mouse::Mouse,
     rec: crate::recorder::Recorder,
     open: bool,
     follow: bool,
@@ -47,6 +51,7 @@ pub struct Editor {
     param: usize,
     step: usize,
     copied: Option<usize>,
+    roll: Option<roll::Roll>,
     anchor: Option<(usize, usize)>,
     clipboard: Option<Clip>,
     order: Option<Vec<u8>>,
@@ -54,6 +59,10 @@ pub struct Editor {
     tempo: Option<StackStr<6>>,
     confirm: Option<ConsoleKey>,
     msg: &'static str,
+}
+
+fn grid_width(cols: usize) -> usize {
+    (cols.saturating_sub(4) / 8).clamp(7, 14)
 }
 
 impl Editor {
@@ -98,6 +107,7 @@ impl Editor {
         vol: &mut dyn FatVolume,
         c: &mut WorkstationConsole,
     ) -> bool {
+        self.cancel_drag();
         if self.rec.active() {
             if key == Escape {
                 self.rec = Default::default();
@@ -164,7 +174,12 @@ impl Editor {
             }
             return true;
         }
-        if self.follow && !matches!(key, F1 | F2 | F7 | Enter | Char(b' ' | b'i' | b'o')) {
+        if self.follow
+            && !matches!(
+                key,
+                F1 | F2 | F7 | Char(b'8') | Enter | Char(b' ' | b'i' | b'o')
+            )
+        {
             self.follow = false;
         }
         if let Some(order) = &mut self.order {
@@ -205,7 +220,7 @@ impl Editor {
             };
             return true;
         }
-        if self.block_key(key, d) {
+        if self.roll_key(key, d) || self.block_key(key, d) {
             return true;
         }
         let (p, l, r) = (self.pat, self.lane, self.row);
@@ -409,6 +424,9 @@ impl Editor {
                     if midi <= 127 {
                         cell.active = true;
                         cell.midi = midi as u8;
+                        if let Some(roll) = &mut self.roll {
+                            roll.focus(cell.midi);
+                        }
                         self.advance();
                     }
                 }
@@ -416,6 +434,9 @@ impl Editor {
             _ => {}
         }
 
+        if matches!(key, F4 | F10 | Char(b'a' | b'f')) {
+            self.focus_roll(d);
+        }
         if let Some(value) = previous {
             self.remember(d, (p, l, r), value);
         }
@@ -461,7 +482,7 @@ impl Editor {
         let main = COL_FG_PRIMARY;
         let grey = COL_FG_MUTED;
         c.fill_row_bg(0, COL_BG_HEADER);
-        text!(0,1,accent,COL_BG_HEADER,"LEVIATHAN   /   TRACKER     EDIT {:X}    {}   {:X}:{:02}    BPM {}.{}    ORDER {:02}/{:02}    XR {}   LATE {}",self.pat,if s.playing{"RUN"}else{"OFF"},s.active_pattern,play,s.bpm_tenths/10,s.bpm_tenths%10,s.chain_entry.map_or(0,|i|i+1),s.chain_len,timing.xruns.unwrap_or(0),timing.deadline_misses.unwrap_or(0));
+        text!(0,1,accent,COL_BG_HEADER,"LEVIATHAN   /   {:11} EDIT {:X}    {}   {:X}:{:02}    BPM {}.{}    ORDER {:02}/{:02}    XR {}   LATE {}",if self.roll.is_some() {"PIANO ROLL"} else {"TRACKER"},self.pat,if s.playing{"RUN"}else{"OFF"},s.active_pattern,play,s.bpm_tenths/10,s.bpm_tenths%10,s.chain_entry.map_or(0,|i|i+1),s.chain_len,timing.xruns.unwrap_or(0),timing.deadline_misses.unwrap_or(0));
         let order = self.order.as_deref().unwrap_or(d.order());
         text!(
             1,
@@ -493,6 +514,20 @@ impl Editor {
                 id
             );
         }
+        if order.len() + 26 <= c.cols {
+            text!(
+                1,
+                c.cols - 17,
+                accent,
+                dark,
+                "{}",
+                if self.roll.is_some() {
+                    "8 Tracker"
+                } else {
+                    "8 Piano roll"
+                }
+            );
+        }
         let selection = self.selection();
         if let Some(entry) = &self.tempo {
             c.fill_row_bg(2, COL_BG_SELECT);
@@ -506,7 +541,20 @@ impl Editor {
             );
         } else if self.order.is_none() && !self.rec.active() {
             let (undo, redo) = self.history.counts();
-            if let Some(area) = selection {
+            if let Some(roll) = &self.roll {
+                let pitch = roll.pitch;
+                text!(
+                    2,
+                    1,
+                    gold,
+                    dark,
+                    "LANE {}   STEP {:02}   {}{}   4 Place   8 Grid",
+                    self.lane,
+                    self.row,
+                    NAMES[(pitch % 12) as usize],
+                    i16::from(pitch / 12) - 1
+                );
+            } else if let Some(area) = selection {
                 text!(
                     2,
                     1,
@@ -553,88 +601,97 @@ impl Editor {
                 redo
             );
         }
-        let width = ((c.cols.saturating_sub(4)) / 8).clamp(7, 14);
-        for lane in 0..8 {
-            let st = d.lane_snapshot(lane).unwrap();
-            let col = 4 + lane * width;
-            let name = MACHINE_SPECS[st.machine_id].badge;
-            text!(
-                3,
-                col,
-                if !st.audible {
-                    COL_FG_ERR
-                } else if lane == self.lane {
-                    gold
-                } else {
-                    accent
-                },
-                dark,
-                "{} {:.4}",
-                lane,
-                name
+        if let Some(roll) = &self.roll {
+            roll.draw(
+                c,
+                d,
+                self,
+                (s.playing && s.active_pattern == self.pat).then_some(play),
             );
-            for r in 0..16 {
-                let n = p.lanes[lane][r];
-                let running = s.playing && s.active_pattern == self.pat && r == play;
-                let selected = selection.is_some_and(|area| area.contains(lane, r));
-                let corner = selected && r == self.row && lane == self.lane;
-                let bg = if corner {
-                    gold
-                } else if selected || (r == self.row && lane == self.lane) {
-                    COL_BG_SELECT
-                } else if running {
-                    COL_BG_HEADER
-                } else if r % 4 == 0 {
-                    COL_BG_PANEL
-                } else {
-                    dark
-                };
-                if lane == 0 {
-                    text!(
-                        4 + r,
-                        0,
-                        if running { green } else { grey },
-                        dark,
-                        "{}{:02}",
-                        if running { ">" } else { " " },
-                        r
-                    );
-                }
-                c.put_span_bg(4 + r, col, width - 1, bg);
-                if n.active {
-                    let fg = if corner {
-                        dark
-                    } else if n.lock.mask != 0 {
+        } else {
+            let width = grid_width(c.cols);
+            for lane in 0..8 {
+                let st = d.lane_snapshot(lane).unwrap();
+                let col = 4 + lane * width;
+                let name = MACHINE_SPECS[st.machine_id].badge;
+                text!(
+                    3,
+                    col,
+                    if !st.audible {
+                        COL_FG_ERR
+                    } else if lane == self.lane {
                         gold
-                    } else if running {
-                        green
                     } else {
-                        main
+                        accent
+                    },
+                    dark,
+                    "{} {:.4}",
+                    lane,
+                    name
+                );
+                for r in 0..16 {
+                    let n = p.lanes[lane][r];
+                    let running = s.playing && s.active_pattern == self.pat && r == play;
+                    let selected = selection.is_some_and(|area| area.contains(lane, r));
+                    let corner = selected && r == self.row && lane == self.lane;
+                    let bg = if corner {
+                        gold
+                    } else if selected || (r == self.row && lane == self.lane) {
+                        COL_BG_SELECT
+                    } else if running {
+                        COL_BG_HEADER
+                    } else if r % 4 == 0 {
+                        COL_BG_PANEL
+                    } else {
+                        dark
                     };
-                    text!(
-                        4 + r,
-                        col,
-                        fg,
-                        bg,
-                        "{}{}{}{:02X}{}",
-                        NAMES[(n.midi % 12) as usize],
-                        i16::from(n.midi / 12) - 1,
-                        if width >= 9 { " " } else { "" },
-                        n.velocity,
-                        if n.lock.mask != 0 { "*" } else { " " }
-                    );
-                    if width >= 13 {
+                    if lane == 0 {
                         text!(
                             4 + r,
-                            col + 7,
-                            if corner { dark } else { grey },
-                            bg,
-                            " {:03}%",
-                            n.probability
+                            0,
+                            if running { green } else { grey },
+                            dark,
+                            "{}{:02}",
+                            if running { ">" } else { " " },
+                            r
                         );
                     }
-                } else {
-                    text!(4 + r, col, if corner { dark } else { grey }, bg, "---");
+                    c.put_span_bg(4 + r, col, width - 1, bg);
+                    if n.active {
+                        let fg = if corner {
+                            dark
+                        } else if n.lock.mask != 0 {
+                            gold
+                        } else if running {
+                            green
+                        } else {
+                            main
+                        };
+                        text!(
+                            4 + r,
+                            col,
+                            fg,
+                            bg,
+                            "{}{}{}{:02X}{}",
+                            NAMES[(n.midi % 12) as usize],
+                            i16::from(n.midi / 12) - 1,
+                            if width >= 9 { " " } else { "" },
+                            n.velocity,
+                            if n.lock.mask != 0 { "*" } else { " " }
+                        );
+                        if width >= 13 {
+                            text!(
+                                4 + r,
+                                col + 7,
+                                if corner { dark } else { grey },
+                                bg,
+                                " {:03}%",
+                                n.probability
+                            );
+                        }
+                    } else {
+                        text!(4 + r, col, if corner { dark } else { grey }, bg, "---");
+                    }
                 }
             }
         }
@@ -675,7 +732,57 @@ impl Editor {
                 self.msg
             }
         );
-        text!(23,1,accent,dark,"OCT {}    STEP {}    LANE {} / {}    ROW {:02}     CLIP {}     NOTES + HEX VELOCITY    * LOCK",4+self.octave,[1,2,4,8,0][self.step],self.lane,lane.machine_slug,self.row,self.copied.map_or('-',|i|b"0123456789ABCDEF"[i] as char));
+        if self.order.is_none() && self.tempo.is_none() && !self.rec.active() {
+            for (col, width, name) in [
+                (
+                    1,
+                    14,
+                    if self.roll.is_some() {
+                        "  TRACKER"
+                    } else {
+                        "  PIANO ROLL"
+                    },
+                ),
+                (17, 14, if s.playing { "  PAUSE" } else { "  PLAY" }),
+                (33, 8, "  UNDO"),
+                (43, 8, "  REDO"),
+            ] {
+                c.put_span_bg(22, col, width, COL_BG_SELECT);
+                c.put_str(22, col, width, name, main, COL_BG_SELECT);
+            }
+            if c.pointer.is_some() {
+                text!(
+                    22,
+                    53,
+                    grey,
+                    dark,
+                    "{}",
+                    if self.roll.is_some() {
+                        "Click write   Drag move   Right erase"
+                    } else {
+                        "Click select   Drag block   Right erase"
+                    }
+                );
+            }
+        }
+        text!(
+            23,
+            1,
+            accent,
+            dark,
+            "OCT {}    STEP {}    LANE {} / {}    ROW {:02}     CLIP {}     {}",
+            4 + self.octave,
+            [1, 2, 4, 8, 0][self.step],
+            self.lane,
+            lane.machine_slug,
+            self.row,
+            self.copied.map_or('-', |i| b"0123456789ABCDEF"[i] as char),
+            if self.roll.is_some() {
+                "4 WRITE PITCH    8 GRID"
+            } else {
+                "NOTES + HEX VELOCITY    * LOCK"
+            }
+        );
         if selection.is_some() {
             text!(
                 25,
@@ -685,6 +792,9 @@ impl Editor {
                 "Arrows resize    F9 copy    Backspace cut    F10 paste    Del clear"
             );
             text!(26,1,accent,dark,"- / =  down / up a semitone      , / slash  down / up an octave      1 or Esc exit");
+        } else if self.roll.is_some() {
+            text!(25,1,main,dark,"Left/Right step   Up/Down pitch   4 place   Del erase step   PgUp/Dn lane   8 tracker");
+            text!(26,1,accent,dark,"Bar width = gate   Thin lines = other lanes   Tab field   - = adjust   1 block in grid");
         } else {
             text!(25,1,main,dark,"Z S X D C V G B H N J M   /   Q 2 W 3 E R 5 T 6 Y 7 U      , / octave     0 step     . skip");
             text!(26,1,main,dark,"Arrows move   PgUp/Dn pattern   Tab field   - = change   [ ] lock slot   9 unlock   Del erase");

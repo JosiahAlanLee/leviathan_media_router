@@ -26,6 +26,6 @@ cp "$prefix/share/OVMF/OVMF_VARS_4M.fd" "$vars"
     -drive "if=pflash,format=raw,file=$vars" \
     -device qemu-xhci,id=xhci -drive "file=$disk,format=raw,if=none,id=stick" \
     -device usb-storage,bus=xhci.0,drive=stick,bootindex=1 \
-    -device bochs-display,romfile= -device usb-kbd,bus=xhci.0 \
+    -device bochs-display,romfile= -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
     -audiodev pa,id=hda0,timer-period=4000,out.frequency=48000,out.buffer-length=12000,out.latency=20000 \
     -device intel-hda -device hda-output,audiodev=hda0

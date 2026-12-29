@@ -55,6 +55,8 @@ pub mod snp_qemu_boot {
     mod laptop;
     #[cfg(feature = "workstation-release")]
     mod memory;
+    mod pointer;
+    mod usb_mouse;
     const LAPTOP: bool = cfg!(feature = "l14");
     use core::ffi::c_void;
     use core::fmt::{self, Write};
@@ -610,6 +612,11 @@ pub mod snp_qemu_boot {
         let mut tx_frame = [0u8; 1514];
         let mut logged_rx_word = false;
         let mut last_ui_refresh_us = 0u64;
+        let mut mouse = if continuous_soak && gop_fb.is_some() {
+            Some(unsafe { pointer::Mouse::new(bs, image_handle, &mut sink) })
+        } else {
+            None
+        };
 
         loop {
             let now_us = hda.poll_clock_us();
@@ -707,6 +714,15 @@ pub mod snp_qemu_boot {
                 },
             );
 
+            if let Some((dx, dy, left, right)) =
+                mouse.as_mut().and_then(|m| m.poll(now_us, &mut tracker))
+            {
+                if console.key_activity(&mut router, now_us) {
+                    tracker.suppress_pointer(left, right);
+                } else {
+                    tracker.pointer(&mut console, &mut dsp, dx, dy, left, right);
+                }
+            }
             // Non-blocking SimpleTextInput keyboard poll + bounded 128-cell GOP flush
             for _ in 0..4 {
                 match unsafe { poll_con_in_key(con_in) } {
@@ -760,6 +776,7 @@ pub mod snp_qemu_boot {
                     if tracker.visible() {
                         tracker.draw(&mut console, &dsp, timing);
                     } else {
+                        console.hide_pointer();
                         console.refresh_shadow_grid(
                             &router,
                             &dsp,
@@ -830,6 +847,7 @@ pub mod snp_qemu_boot {
             }
         }
 
+        let mouse_released = mouse.is_none_or(|m| m.stop(&mut sink));
         unsafe {
             let close_fn: unsafe extern "win64" fn(
                 EfiHandle,
@@ -849,6 +867,10 @@ pub mod snp_qemu_boot {
             if !rt.is_null() {
                 ((*rt).reset_system)(2, EFI_SUCCESS, 0, null());
             }
+        }
+        // Do not unload the image with a live callback if ResetSystem returned.
+        while !mouse_released {
+            core::hint::spin_loop();
         }
         EFI_SUCCESS
     }

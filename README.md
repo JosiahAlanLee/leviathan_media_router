@@ -97,7 +97,7 @@ The [driver](src/hda.rs) acknowledges codec responses with controller interrupts
 
 ### Standalone EFI tracker
 
-This workstation runs in the **live-qemu** boot-services image. It uses the EFI keyboard, graphics output and the boot volume. The separate post-ExitBootServices hardware build has no workstation UI. Install the SDL and PulseAudio QEMU modules for interactive playback (PipeWire-Pulse works as the server). Start with the volume down. The demo starts at boot.
+This workstation runs in the **live-qemu** boot-services image. It uses the EFI keyboard, relative mouse, graphics output and the boot volume. The separate post-ExitBootServices hardware build has no workstation UI. Install the SDL and PulseAudio QEMU modules for interactive playback (PipeWire-Pulse works as the server). Start with the volume down. The demo starts at boot.
 
 ```sh
 bash scripts/build_uefi.sh live-qemu
@@ -110,6 +110,9 @@ The launcher boots without networking and creates a persistent `workstation.img`
 
 | Tracker keys | Action |
 | --- | --- |
+| 8 | Switch between tracker and piano roll at the same pattern, lane and step. Escape returns from the roll. |
+| Piano roll arrows, Home / End | Move left/right in time, up/down in semitones (MIDI 0–127), jump to the first/last step. Occupied steps focus their pitch. |
+| Piano roll 4, Page Up / Down | Write the cursor pitch and advance, or change lanes. Delete clears the lane step regardless of pitch. |
 | Arrows, Home, End, Page Up/Down | Move between lanes and rows, jump to the top or bottom, change pattern |
 | Z S X D C V G B H N J M and Q 2 W 3 E R 5 T 6 Y 7 U | Two chromatic octaves from C4 |
 | Comma / slash, 0, period | Lower / raise octave, cycle advance through 1/2/4/8/0, skip ahead |
@@ -130,6 +133,19 @@ The launcher boots without networking and creates a persistent `workstation.img`
 | P / Escape during recording | Play the order into a stereo WAV / cancel the take |
 | F3 | Switch to the shell and FAT browser. Tab changes pane. |
 
+**Mouse controls in live-qemu and the offline workstation.** Connect a relative mouse before boot. The toolbar below the grid switches views, pauses or resumes playback, and undoes or redoes an edit. Keyboard shortcuts remain available.
+
+| View | Left button | Right button |
+| --- | --- | --- |
+| Tracker | Click to select a cell. Drag across lanes and steps to select a block for the existing clipboard and transpose controls. | Clear the clicked cell. |
+| Piano roll | Click a pitch to write it. Drag an existing note to move it in time or pitch. Click the lane list to change lanes. | Erase a note at its pitch in the active lane. |
+
+Each note move is one undo step. A move to another occupied step is refused. Release outside the roll to cancel. Clicking a different pitch in the same step replaces its pitch and preserves the other fields. Grey notes are references to other lanes.
+
+The workstation accepts UEFI Simple Pointer input. For an unclaimed HID boot mouse it can also request interrupt reports via firmware USB I/O. It leaves bound devices alone and cancels its subscription on shutdown. Attach peripherals before boot and leave them connected for the session. Hot-plug, absolute tablets, wheel input and extra buttons are outside this implementation.
+
+**Piano roll.** Press 8, aim with the arrows and press 4 to place a note. Each of the 16 columns is one tracker step. A lane holds one note per step. Replacing pitch keeps velocity, gate, probability and locks. The gold key marks the cursor, bar width shows gate, thin grey lines show other lanes and green marks playback. The keyboard note keys, Tab and field adjustments, transport, save/load and A/F history work in either view. Use 8 to change patterns in the grid. Starting a block or pasting a block brings up the grid so all affected lanes are visible. Switching views ends a selection and keeps the clipboard.
+
 **Move a phrase.** Press 1, then Right and Down twice to select two lanes by three rows. F9 copies the highlighted cells, including rests, velocities and sound locks. Move to the destination, optionally changing patterns with Page Down. F10 replaces cells from the top left and selects the pasted block. Press equals to raise it a semitone, then Escape to resume note entry. If a paste would run off the grid or a pitch would leave MIDI 0–127, the entire edit is cancelled. Block operations leave pattern timing and ByteBus automation alone. Whole-pattern copies include both. Each block edit is one undo step.
 
 **Undo and redo.** A and F work from the grid. In the order editor they still enter pattern IDs. Accepting an order or tempo, pasting, clearing a pattern or clearing the whole bank counts as one edit. Notes, locks, timing, lane levels and mutes are reversible too. Undoing or redoing a bank clear leaves playback stopped. Moving, copying and saving keep redo available. A new edit discards the redo branch. F2 saves the current score, and a successful load starts a fresh history. History stays in RAM for up to 32 edits or 32 stored patterns, whichever fills first. Each block edit uses one pattern slot. A bank clear uses 16 stored patterns.
@@ -147,7 +163,7 @@ mcopy -i "$HOME/.local/share/leviathan-efi/workstation.img@@1048576" ::TAKE00.WA
 
 Run `bash scripts/build_uefi.sh l14` and extract `target/uefi/leviathan-l14-usb.zip` to the root of a dedicated writable FAT32 boot volume. Keep `RNET.TAG` beside `EFI`. Optionally copy a tracker project to `SCOREA.LVT`. Use the one-time UEFI boot menu (Esc then F9 on the HP, F12 on the ThinkPad). This build is unsigned.
 
-The offline app keeps UEFI services active, uses the firmware console for keyboard and a single display, and skips network startup. Audio is experimental on the HP 15-f033wm (Intel 8086:0f04) and ThinkPad L14 Gen 3 (Intel 51c8/51ca). The KVM test uses 2668. Check the numbered LEV logs on USB for the controller, codec and output pin readbacks. On shutdown, HDA stop records the DMA cursor, status and highest absolute 16-bit monitor sample rendered for the ring. A nonzero peak alone cannot confirm speaker output. Create `SILENT.TXT` in the root to skip probing. Silent editing uses approximate timing. Mouse and external display management are outside this build.
+The offline app keeps UEFI services active, uses the firmware console for keyboard and a single display, and skips network startup. Audio is experimental on the HP 15-f033wm (Intel 8086:0f04) and ThinkPad L14 Gen 3 (Intel 51c8/51ca). The KVM test uses 2668. Check the numbered LEV logs on USB for the controller, codec and output pin readbacks. On shutdown, HDA stop records the DMA cursor, status and highest absolute 16-bit monitor sample rendered for the ring. A nonzero peak alone cannot confirm speaker output. Create `SILENT.TXT` in the root to skip probing. Silent editing uses approximate timing. Connect a mouse before boot. External display management is outside this build.
 
 #### HP headphone trial
 

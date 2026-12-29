@@ -10,6 +10,7 @@
 //! strips so audio polling can run between framebuffer writes.
 
 use alloc::boxed::Box;
+mod cursor;
 pub mod tracker;
 use core::ffi::c_void;
 use core::fmt::{self, Write as FmtWrite};
@@ -218,6 +219,7 @@ pub struct WorkstationConsole {
     blank_timeout_secs: u32,
     last_input_us: u64,
     scan_cursor: usize,
+    pointer: Option<(usize, usize)>,
     grid: Box<GridBuffers>,
 
     focus: FocusPane,
@@ -315,6 +317,7 @@ impl WorkstationConsole {
             blank_timeout_secs: 0,
             last_input_us: 0,
             scan_cursor: 0,
+            pointer: None,
             grid: Box::new(GridBuffers {
                 front: [[Cell::UNPAINTED; MAX_GRID_COLS]; MAX_GRID_ROWS],
                 back: [[Cell::BLANK; MAX_GRID_COLS]; MAX_GRID_ROWS],
@@ -2016,6 +2019,7 @@ impl WorkstationConsole {
             if self.grid.front[row][col] != desired {
                 self.grid.front[row][col] = desired;
                 self.blit_cell(fb, row, col, desired);
+                self.paint_arrow(fb, row, col);
                 flushed += 1;
             }
             idx += 1;
@@ -2100,7 +2104,11 @@ impl WorkstationConsole {
         } else {
             (b'?' - 0x20) as usize
         };
-        let glyph = FONT8X8_ASCII[g_idx];
+        let glyph = if cell.ch >= 0x80 {
+            tracker::roll_glyph(cell.ch)
+        } else {
+            FONT8X8_ASCII[g_idx]
+        };
 
         let top_pad = 2 * s;
         for py in 0..top_pad {
