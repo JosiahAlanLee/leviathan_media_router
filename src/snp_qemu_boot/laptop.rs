@@ -431,6 +431,7 @@ pub(super) unsafe fn run(
     let mut tracker = Editor::default();
 
     let mut console = WorkstationConsole::new(Some(fb));
+    tracker.prepare_visuals(&console);
     #[cfg(not(feature = "workstation-release"))]
     let mut router = DualFabricRouter::new(RouterConfig {
         control_ip: CoreIpv4::from(CTRL_VM_IP),
@@ -522,7 +523,7 @@ pub(super) unsafe fn run(
                 live_blocks += 1;
             }
             if started {
-                dsp.render_quantum(None, pcm, None);
+                tracker.render_local(&mut dsp, pcm);
                 tracker.capture(pcm, dsp.playing());
             } else {
                 pcm.fill([0; 2]);
@@ -912,6 +913,9 @@ pub(super) unsafe fn run(
             last_ui = now;
         }
         console.flush_dirty_to_gop(DEFAULT_DIRTY_CELL_BUDGET.min(32));
+        if !off && !console.is_screen_blanked() && n <= 1 {
+            tracker.visual_slice(&mut console, &dsp, ui_start);
+        }
         if let Some(card) = &mut hda {
             turn.display = card.poll_clock_us().saturating_sub(ui_start);
             diag.max_display = diag.max_display.max(turn.display);
@@ -931,6 +935,11 @@ pub(super) unsafe fn run(
     midi.stop(sink);
     mouse.stop(sink);
     diag.log(sink);
+    let frames = tracker.visual_frames();
+    sink.log(format_args!(
+        "Visual frames gyre={} scope={} ribbon={}",
+        frames[0], frames[1], frames[2]
+    ));
     if hp {
         sink.log(format_args!(
             "HP21 verified transitions open={opens} mute={closes}"

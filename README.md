@@ -161,6 +161,20 @@ For a live take, click **Record**, then hold the left button in the graph. This 
 
 Stop before saving with **F2**. The optional AU01 extension stores nondefault curves with the score CRC. Older builds cannot read scores containing AU01, so keep a backup before switching versions. After building l14-sse2, run `bash scripts/test_automation.sh both` for separate QEMU/KVM visual and real-time audio checks.
 
+**Visuals.** On the local laptop and workstation profiles, click **# VISUALS** in the tracker or piano roll, or press **#**. The view needs a console grid of at least 100 columns and 25 rows. Use **Space** or **Play** to toggle playback. Click a preset or use **1**, **2** or **3**. **Esc** returns to the previous editor while playback continues.
+
+| Preset | Response | Controls |
+| --- | --- | --- |
+| 1 GYRE | Beat-synced feedback with lane 0 zoom, clip highlights and MIDI color | Warp, Decay, Kick zoom, FX glow, Floor |
+| 2 SCOPE | Eight animated traces following lane envelopes, with trails | Decay |
+| 3 FX RIBBON | Eight level bars with a send and drive halo | FX glow |
+
+Drag a lit slider to adjust it. Right-click to restore its default. Settings are shared across the three presets and last for the session. SCOPE draws an envelope-driven oscillator for each lane. FX glow estimates send activity from stem peaks and send settings. The extra activity strip appears on grids with at least 36 rows.
+
+The three renderers adapt leviathan-visual-deck v0.2.0. Two 480 × 160 pixel planes and eight stem delays are allocated before HDA starts. The local mixer observes stereo stems only while the view is open. The display loop latches one snapshot per frame and draws four rows per eligible poll through the bounded GOP writer. It skips graphics during multi-block audio catch-up. This view does not load video or use networking.
+
+After building l14-sse2, run `bash scripts/test_visuals.sh both` for separate QEMU/KVM screenshot and audio checks. For a longer run, use `VISUAL_CYCLES=16 bash scripts/test_visuals.sh audio`. The guest logs frame counts per preset, maximum display time, audio timing, xruns and misses.
+
 **Editor colors.** The tracker, piano roll and file manager share a CrunchBang-inspired charcoal theme. Slate blue marks the selection. Sand marks the active corner of a block, the pitch cursor and parameter locks. The piano roll draws the current lane in pale blue and other lanes as thin gray lines. Sage follows playback and lights the stereo meters. Amber and red mark high levels and clipping.
 
 **Graphical mixer.** Click **MIXER** or press **!** from the tracker or piano roll. Each strip controls one lane across every pattern. Drag the vertical fader for 0–125% gain and the horizontal sliders for stereo pan, Delay and Space FX sends. Space FX feeds the shared Spoon Bender return. A zero send removes that lane’s additional contribution. Mute preserves the settings. Right-click a control to center pan, clear a send or restore 100% gain. The green tick marks unity. The stereo peaks and clip lights show the master output.
