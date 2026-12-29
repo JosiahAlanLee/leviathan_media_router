@@ -36,3 +36,21 @@ The workstation-release suite adds manual cutout, overload, missing-codec and un
 The development key checks require Python 3.11+, OpenSSL 3, an owner-only directory and owner-only regular files with one link. Keep both db.key and db.pem in the private directory restricted. The [release custody rehearsal](release-custody.md) uses separate public certificates and external approvals.
 
 See [final packaging and strict runtime verification](final-packaging.md) for the memory protection tests and firmware prerequisites.
+
+## Separate visual and audio regressions
+
+Run the following after building and privately signing `workstation-release`. Use KVM, ffmpeg and the memory-protected OVMF pair described in [final packaging](final-packaging.md). The combined command runs the guests sequentially to avoid competing for CPU time.
+
+```sh
+WS_REQUIRE_MEMORY=1 bash scripts/test_secure_boot.sh workstation-release both
+```
+
+Use `visual` or `audio` instead of `both` to run a single pass. Omitting the pass keeps the original Secure Boot suite, including fault injection and recording. Each split invocation verifies the signed package, enrolls the development certificate in disposable firmware, and checks that OVMF refuses both unsigned and modified images. Each guest starts with fresh copies of the enrolled variables and the same hash-checked disk.
+
+- **Visual** captures mixer, FX rack, file browser and instrument screens. It checks control positions, edits and score recall. QEMU screen capture can delay the virtual audio clock reads, so this pass reports deadline misses without using them as a timing verdict. Xruns and unexpected audio cutouts still fail.
+- **Audio** replays the mixer and FX gestures without any screenshot commands. It requires non-silent 48 kHz stereo output in both channels, score recall, zero missed deadlines, zero xruns and no cutout. The guest raises its monitor gain for the WAV capture. No host speaker output is used.
+- **Both** also compares the two mixer and FX input sequences after excluding screenshots, and compares both saved score slots byte for byte between passes.
+
+The printed evidence directory contains logs, command traces, captures and disposable disks. Check `audio/{mixer,fx}/guest.log` for mean and peak callback durations in microseconds. The 64-frame budget is 1,333 µs. These virtual-machine results do not measure physical output latency.
+
+For the unsigned l14-sse2 development image, `test_graphical_mixer.sh` and `test_fx_rack.sh` accept `visual`, `audio` or `both` (default).
