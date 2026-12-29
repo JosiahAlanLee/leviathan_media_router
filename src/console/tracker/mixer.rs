@@ -16,6 +16,9 @@ impl Editor {
         if row == 2 && (self.tempo.is_some() || self.order.is_some() || self.rec.active()) {
             return;
         }
+        self.draw_meters(c, d, row);
+    }
+    pub(super) fn draw_meters(&self, c: &mut WorkstationConsole, d: &Dsp, row: usize) {
         c.fill_row_bg(row, SIDE);
         let mut line = StackStr::<64>::new();
         let width = (c.cols.saturating_sub(32) / 2).clamp(6, 22);
@@ -61,6 +64,9 @@ impl Editor {
                 if clip { COL_FG_PRIMARY } else { DIM },
                 if clip { COL_FG_ERR } else { bg },
             );
+        }
+        if self.desk.open {
+            return;
         }
         let x = 5 + 2 * (width + 13);
         line.clear();
