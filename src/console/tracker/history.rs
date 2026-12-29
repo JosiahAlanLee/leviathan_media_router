@@ -68,6 +68,7 @@ pub(super) enum Value {
     Timing(PlaybackRate, f32),
     Patch(leviathan_dsp::LanePatch),
     Level(i32),
+    Fx(crate::dsp_engine::fx::Settings),
     Mix(desk::Control, i32),
     Audible(bool),
     Tempo(u32),
@@ -97,6 +98,7 @@ impl Value {
             Self::Note(n) => *n != pat.lanes[l][r],
             Self::Timing(rate, swing) => *rate != pat.rate || *swing != pat.swing,
             Self::Patch(patch) => *patch != d.lane_patch(l),
+            Self::Fx(v) => *v != d.fx,
             Self::Mix(field, v) => *v != field.get(d.lane_snapshot(l).unwrap()),
             Self::Level(v) => *v != d.lane_snapshot(l).unwrap().level_millis,
             Self::Audible(v) => *v != (d.audible_mask() & (1 << l) != 0),
@@ -130,6 +132,11 @@ impl Value {
                 let current = d.lane_patch(l);
                 d.replace_lane_patch(l, *patch);
                 *patch = current;
+            }
+            Self::Fx(v) => {
+                let old = d.fx;
+                d.set_fx(*v);
+                *v = old;
             }
             Self::Mix(field, v) => {
                 let current = field.get(d.lane_snapshot(l).unwrap());
@@ -411,6 +418,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rack_drag_history_bypass_and_mixer_sends() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        s.press(&[Char(b'!')]);
+        s.click(44, 1);
+        assert!(s.editor.desk.rack);
+        let old = s.dsp.fx;
+        s.point(16, 23, true, false);
+        s.point(110, 34, true, false);
+        s.point(110, 34, false, false);
+        assert_eq!(s.dsp.fx.values[5], 12);
+        s.click(16, 1);
+        assert_eq!(s.dsp.fx, old);
+        s.click(24, 1);
+        assert_eq!(s.dsp.fx.values[5], 12);
+        s.click(51, 21);
+        assert!(!s.dsp.fx.on(2));
+        assert_eq!(s.dsp.fx.values[5], 12);
+        s.click(47, 14);
+        s.click(51, 6);
+        assert!(!s.dsp.fx.on(0));
+        assert_eq!(s.dsp.lane_snapshot(0).unwrap().delay_send_millis, 1000);
+        s.click(44, 1);
+        assert!(!s.editor.desk.rack);
+        s.click(2, 9);
+        assert_eq!(s.dsp.lane_snapshot(0).unwrap().delay_send_millis, 0);
+    }
+    #[test]
+    fn rack_modules_change_rendered_audio() {
+        for (x, y) in [(30, 11), (98, 8), (43, 23), (95, 32)] {
+            let mut s = Session::new();
+            let mut reference = Session::new();
+            s.console.cols = 116;
+            s.console.rows = 40;
+            s.press(&[Char(b'!'), Char(b'x')]);
+            s.click(x, y);
+            if y == 32 {
+                s.click(92, 26);
+            }
+            s.dsp.set_playing(true);
+            reference.dsp.set_playing(true);
+            let mut a = [[0; 2]; crate::hda::HDA_QUANTUM_FRAMES];
+            let mut b = a;
+            assert!(
+                (0..256).any(|_| {
+                    s.dsp.render_quantum(None, &mut a, None);
+                    reference.dsp.render_quantum(None, &mut b, None);
+                    a != b
+                }),
+                "rack {x},{y}"
+            );
+        }
+    }
     #[test]
     fn mixer_send_changes_rendered_audio() {
         for row in [9, 12] {

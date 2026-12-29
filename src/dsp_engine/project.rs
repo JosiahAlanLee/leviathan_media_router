@@ -73,6 +73,13 @@ impl BareMetalDspEngine {
                 }
             }
         }
+        if self.fx != fx::Settings::default() {
+            v.extend(b"FX01");
+            v.push(self.fx.enabled);
+            for n in self.fx.values {
+                v.extend(n.to_le_bytes());
+            }
+        }
         v.extend(crc(&v).to_le_bytes());
         v
     }
@@ -152,6 +159,20 @@ impl BareMetalDspEngine {
                     lane[row] = note;
                 }
             }
+        }
+        if !buf.is_empty() {
+            if take::<4>(&mut buf)? != *b"FX01" {
+                return None;
+            }
+            let mut s = fx::Settings::default();
+            s.enabled = take::<1>(&mut buf)?[0];
+            for n in &mut s.values {
+                *n = i16::from_le_bytes(take(&mut buf)?);
+            }
+            if !s.valid() {
+                return None;
+            }
+            d.set_fx(s);
         }
         d.reset_transport();
         buf.is_empty().then_some(d)
@@ -238,6 +259,29 @@ fn latest(
 mod tests {
     use super::*;
     use crate::fat_fs::MemFatVolume;
+    #[test]
+    fn fx_trailer_is_optional_and_checked() {
+        let mut d = BareMetalDspEngine::new_boot_demo();
+        let legacy = d.encode(1);
+        let decode = |v: &[u8]| BareMetalDspEngine::decode(&v[8..v.len() - 4]);
+        assert_eq!(decode(&legacy).unwrap().fx, fx::Settings::default());
+        let mut s = d.fx;
+        s.enabled = 6;
+        s.values[2] = -197;
+        s.values[9] = 4;
+        d.set_fx(s);
+        let mut v = d.encode(1);
+        assert_eq!(v.len(), legacy.len() + 31);
+        assert_eq!(decode(&v).unwrap().fx, s);
+        assert!(decode(&v[..v.len() - 1]).is_none());
+        let start = v.len() - 35;
+        for index in [0, 4, 5, 23] {
+            let old = v[start + index];
+            v[start + index] = 255;
+            assert!(decode(&v).is_none());
+            v[start + index] = old;
+        }
+    }
     #[test]
     fn recover_last_complete_generation() {
         let mut d = BareMetalDspEngine::new_boot_demo();

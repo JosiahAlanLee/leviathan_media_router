@@ -49,7 +49,9 @@ impl Control {
 #[derive(Debug, Default)]
 pub(super) struct Desk {
     pub open: bool,
-    field: Control,
+    pub rack: bool,
+    pub param: usize,
+    pub field: Control,
     // Some(false) while pressed until the first effective change creates an undo entry.
     pub drag: Option<bool>,
 }
@@ -124,11 +126,12 @@ impl Editor {
         self.anchor = None;
         self.follow = false;
         self.msg = "";
+        self.desk.rack = false;
         self.desk.open = true;
         c.ui_dirty = true;
     }
 
-    fn mix_change(&mut self, d: &mut Dsp, value: i32) {
+    pub(super) fn mix_change(&mut self, d: &mut Dsp, value: i32) {
         let field = self.desk.field;
         let old = field.get(d.lane_snapshot(self.lane).unwrap());
         if value == old || !field.set(d, self.lane, value) {
@@ -146,6 +149,11 @@ impl Editor {
         c.ui_dirty = true;
         self.msg = "";
         match key {
+            Char(b'x' | b'X') => self.desk.rack = !self.desk.rack,
+            Escape | F3 | Char(b'!') if self.desk.rack => self.desk.rack = false,
+            Tab | Up | Down | Char(b'-' | b'=' | b'b' | b'B') if self.desk.rack => {
+                self.fx_key(key, d)
+            }
             Escape | F3 | Char(b'!') => {
                 self.desk.open = false;
                 self.focus_roll(d);
@@ -210,6 +218,7 @@ impl Editor {
                     1..=10 => Char(b' '),
                     12..=19 => Char(b'a'),
                     21..=28 => Char(b'f'),
+                    39..=49 => Char(b'x'),
                     30..=37 => {
                         self.files.pending = Some(F2);
                         return;
@@ -220,6 +229,12 @@ impl Editor {
                 self.desk_key(key, d, c);
                 return;
             }
+        }
+        if self.desk.rack {
+            self.fx_pointer(c, d, x, y, press, left);
+            return;
+        }
+        if press {
             let Some(offset) = x.checked_sub(layout.left) else {
                 return;
             };
@@ -283,7 +298,18 @@ impl Editor {
             line.clear();let _=write!(line,$($arg)*);c.put_str($y,$x,$len,line.as_str(),$fg,$bg);
         }}}
         c.fill_row_bg(0, BLACK);
-        c.put_str(0, 1, 35, "#!   LEVIATHAN    /    Mixer", WHITE, BLACK);
+        c.put_str(
+            0,
+            1,
+            35,
+            if self.desk.rack {
+                "#!   LEVIATHAN    /    FX Rack"
+            } else {
+                "#!   LEVIATHAN    /    Mixer"
+            },
+            WHITE,
+            BLACK,
+        );
         let s = d.score_snapshot();
         label!(
             0,
@@ -308,6 +334,14 @@ impl Editor {
             (12, "  UNDO  "),
             (21, "  REDO  "),
             (30, "  SAVE  "),
+            (
+                39,
+                if self.desk.rack {
+                    "   MIXER   "
+                } else {
+                    "  FX RACK  "
+                },
+            ),
             (w - 11, "   BACK   "),
         ] {
             let live = x == 1 && d.playing();
@@ -321,6 +355,10 @@ impl Editor {
             );
         }
         self.draw_meters(c, d, 2);
+        if self.desk.rack {
+            self.draw_fx(c, d);
+            return;
+        }
         for lane in 0..8 {
             let strip = d.lane_snapshot(lane).unwrap();
             let selected = lane == self.lane;
