@@ -725,7 +725,10 @@ pub mod snp_qemu_boot {
             }
             // Non-blocking SimpleTextInput keyboard poll + bounded 128-cell GOP flush
             for _ in 0..4 {
-                match unsafe { poll_con_in_key(con_in) } {
+                match tracker
+                    .take_file_key()
+                    .or_else(|| unsafe { poll_con_in_key(con_in) })
+                {
                     Some(_) if console.key_activity(&mut router, now_us) => {
                         tracker.cancel_confirmation()
                     }

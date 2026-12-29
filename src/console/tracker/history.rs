@@ -66,6 +66,7 @@ pub(super) enum Value {
     Note(NoteCell),
     Block(block::Block),
     Timing(PlaybackRate, f32),
+    Patch(leviathan_dsp::LanePatch),
     Level(i32),
     Audible(bool),
     Tempo(u32),
@@ -94,6 +95,7 @@ impl Value {
             Self::Block(b) => b.changed(pat),
             Self::Note(n) => *n != pat.lanes[l][r],
             Self::Timing(rate, swing) => *rate != pat.rate || *swing != pat.swing,
+            Self::Patch(patch) => *patch != d.lane_patch(l),
             Self::Level(v) => *v != d.lane_snapshot(l).unwrap().level_millis,
             Self::Audible(v) => *v != (d.audible_mask() & (1 << l) != 0),
             Self::Tempo(v) => *v != d.bpm_tenths(),
@@ -121,6 +123,11 @@ impl Value {
                 swap(rate, &mut d.patterns[p].rate);
                 swap(swing, &mut d.patterns[p].swing);
                 d.player.invalidate_pattern_timing(p);
+            }
+            Self::Patch(patch) => {
+                let current = d.lane_patch(l);
+                d.replace_lane_patch(l, *patch);
+                *patch = current;
             }
             Self::Level(v) => {
                 let old = d.lane_snapshot(l).unwrap().level_millis;
@@ -297,7 +304,122 @@ mod tests {
         fn click(&mut self, col: usize, row: usize) {
             self.point(col, row, true, false);
             self.point(col, row, false, false);
+            if let Some(key) = self.editor.take_file_key() {
+                self.press(&[key]);
+            }
         }
+    }
+
+    #[test]
+    fn instrument_catalog_mouse_round_trip() {
+        use leviathan_dsp::LanePatch;
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        let mut old = s.dsp.lane_patch(1);
+        old.params[0] = 0.123;
+        s.dsp.replace_lane_patch(1, old);
+        let mix = s.dsp.lane_channel(1);
+        let pattern = PatternData::capture(&s.dsp.patterns[0]);
+        s.click(20, 3);
+        s.click(71, 23);
+        s.click(96, 36);
+        assert_eq!(s.editor.lane, 0);
+        assert_eq!(s.dsp.lane_patch(1), old);
+        assert_eq!(s.editor.history.counts(), (0, 0));
+        for (i, spec) in MACHINE_SPECS.iter().enumerate() {
+            s.click(20, 3);
+            s.click(20 + 50 * (i / 19), 5 + i % 19);
+            s.editor
+                .draw(&mut s.console, &s.dsp, AudioTiming::default());
+            assert_eq!(s.dsp.lane_patch(1), old);
+            s.click(108, 36);
+            let new = LanePatch::for_machine_with_calibration(spec.kind);
+            assert_eq!(s.dsp.lane_patch(1), new);
+            s.press(&[UNDO]);
+            assert_eq!(s.dsp.lane_patch(1), old);
+            s.press(&[REDO]);
+            assert_eq!(s.dsp.lane_patch(1), new);
+            assert_eq!(s.dsp.lane_channel(1), mix);
+            assert!(pattern.matches(&s.dsp.patterns[0]));
+            s.dsp.set_playing(true);
+            s.dsp
+                .render_quantum(None, &mut [[0; 2]; crate::hda::HDA_QUANTUM_FRAMES], None);
+            s.dsp.set_playing(false);
+            old = new;
+        }
+    }
+
+    #[test]
+    fn instruments_compact_paging_and_modal_keys() {
+        let mut s = Session::new();
+        s.console.cols = 64;
+        s.console.rows = 22;
+        s.press(&[Char(b'8'), Char(b'?'), Char(b'7'), Home, F12, F12]);
+        s.editor
+            .draw(&mut s.console, &s.dsp, AudioTiming::default());
+        for _ in 0..3 {
+            s.click(12, 18);
+        }
+        s.click(22, 9);
+        s.click(56, 18);
+        assert_eq!(s.dsp.lane_patch(7).machine, MACHINE_SPECS[37].kind);
+        assert!(s.editor.roll.is_some());
+        s.press(&[Char(b'?'), Enter, UNDO]);
+        assert_eq!(s.dsp.lane_patch(7).machine, MACHINE_SPECS[0].kind);
+        s.press(&[Char(b'?'), End, Escape, REDO]);
+        assert_eq!(s.dsp.lane_patch(7).machine, MACHINE_SPECS[37].kind);
+    }
+
+    #[test]
+    fn file_browser_cancel_corrupt_and_restore() {
+        let mut s = Session::new();
+        let level = |s: &Session| s.dsp.lane_snapshot(0).unwrap().level_millis;
+        s.disk.write_file("/SONG00.LVT", b"bad").unwrap();
+        s.disk.write_file("/OTHER.LVT", b"ignored").unwrap();
+        s.disk.write_file("/TAKE01.WAV", b"audio").unwrap();
+        assert_eq!(s.disk.tracker_files().unwrap().0.len(), 2);
+        s.dsp.set_playing(true);
+        s.click(95, 22);
+        assert!(!s.editor.browsing());
+        s.dsp.set_playing(false);
+        s.click(95, 22);
+        assert!(s.editor.browsing());
+        s.click(80, 2);
+        assert_eq!(s.disk.read_file("/SONG00.LVT", &mut [0; 3]), Ok(3));
+        s.press(&[Escape, Char(b'<'), Char(b'`'), Char(b'3'), Enter, Enter]);
+        assert!(s.editor.browsing());
+        s.press(&[Escape, UNDO]);
+        assert_eq!(level(&s), 780);
+        s.press(&[REDO, Char(b'`'), Char(b'4'), Enter, Enter]);
+        assert!(s.editor.browsing());
+        s.click(5, 8);
+        s.click(24, 7);
+        s.click(90, 30);
+        s.click(78, 30);
+        assert!(s.editor.browsing());
+        assert_eq!(level(&s), 730);
+        s.press(&[Enter, Enter, UNDO]);
+        assert!(!s.editor.browsing());
+        assert_eq!(level(&s), 780);
+    }
+
+    #[test]
+    fn paged_snapshot_and_full_directory() {
+        let mut s = Session::new();
+        for i in 0..63 {
+            s.disk
+                .write_file(&alloc::format!("/SONG{i:02}.LVT"), b"x")
+                .unwrap();
+        }
+        s.console.cols = 64;
+        s.console.rows = 22;
+        s.click(60, 1);
+        s.press(&[F2, F2]);
+        assert_eq!(s.disk.tracker_files().unwrap().0.len(), 64);
+        assert!(s.disk.read_file("/SONG64.LVT", &mut [0]).is_err());
+        s.press(&[Home, PageDown, End, Enter, Enter]);
+        assert!(!s.editor.browsing());
     }
 
     #[test]
@@ -478,7 +600,7 @@ mod tests {
             let grid = &s.console.grid.back;
             assert_eq!(grid[13][7].ch, 0x88);
             assert_eq!(grid[11][7].ch, 0x8a);
-            assert_eq!(grid[3][6].bg, COL_FG_OK);
+            assert_eq!(grid[3][6].bg, SAGE);
         }
         s.press(&[Char(b'8')]);
         assert!(s.dsp.playing());
@@ -523,6 +645,24 @@ mod tests {
         assert!(!s.dsp.patterns[1].lanes[1][1].active);
         s.press(&[REDO, REDO, REDO]);
         assert_eq!(s.dsp.patterns[1].lanes[1][1], NoteCell { midi: 71, ..n });
+    }
+
+    #[test]
+    fn graphite_block_keeps_cursor_distinct_from_selection() {
+        let mut s = Session::new();
+        s.press(&[F12, F12, Char(b'1'), Down, Right]);
+        for cols in [64, 100, 116] {
+            s.console.cols = cols;
+            s.editor
+                .draw(&mut s.console, &s.dsp, AudioTiming::default());
+            let grid = &s.console.grid.back;
+            let lane = 4 + grid_width(cols);
+            assert_eq!(grid[4][4].bg, SELECT);
+            assert_eq!(grid[4][4].fg, WHITE);
+            assert_eq!(grid[5][lane].bg, SAND);
+            assert_eq!(grid[5][lane].fg, BASE);
+            assert_eq!(grid[3][lane].bg, SELECT);
+        }
     }
 
     #[test]

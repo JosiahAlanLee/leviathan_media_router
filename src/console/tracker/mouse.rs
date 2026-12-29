@@ -61,12 +61,41 @@ impl Editor {
             return;
         }
         let press = prev == 0 && buttons != 0;
+        if self.picker.is_some() {
+            if press && left {
+                self.instrument_click(c, d, x, y);
+            }
+            return;
+        }
+        if self.browsing() {
+            if press && left {
+                self.files.click(x, y, c);
+            }
+            return;
+        }
         if press {
             self.cancel_drag();
             self.confirm = None;
             self.msg = "";
             c.ui_dirty = true;
             if left {
+                let (ix, iy) = instruments::button(c);
+                if y == iy && (ix..ix + instruments::LABEL.len()).contains(&x) {
+                    self.open_instruments(c, d, self.lane);
+                    return;
+                }
+                if self.roll.is_none() && y == 3 && x >= 4 {
+                    let lane = (x - 4) / grid_width(c.cols);
+                    if lane < 8 {
+                        self.open_instruments(c, d, lane);
+                    }
+                    return;
+                }
+                let (bx, by) = browser::button(c);
+                if y == by && (bx..bx + 7).contains(&x) {
+                    self.files.pending = Some(Char(b'`'));
+                    return;
+                }
                 if (y == 1
                     && d.order().len() + 26 <= c.cols
                     && (c.cols - 17..c.cols - 7).contains(&x))
