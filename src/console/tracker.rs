@@ -6,6 +6,7 @@ mod desk;
 mod fx;
 mod history;
 mod instruments;
+mod midi;
 mod mixer;
 mod mouse;
 mod roll;
@@ -46,6 +47,8 @@ enum Clip {
 pub struct Editor {
     history: History,
     mouse: mouse::Mouse,
+    midi_present: bool,
+    midi_step: bool,
     files: browser::Files,
     desk: desk::Desk,
     picker: Option<instruments::Picker>,
@@ -128,6 +131,9 @@ impl Editor {
         c: &mut WorkstationConsole,
     ) -> bool {
         self.cancel_drag();
+        if key == Escape {
+            d.midi_silence();
+        }
         if self.desk.open {
             if key == F2 {
                 self.save_score(d, vol);
@@ -281,6 +287,10 @@ impl Editor {
                 F8 => "F8 again: erase this pattern",
                 _ => "F12 again: clear the entire grid and order",
             };
+            return true;
+        }
+        if self.midi_present && key == Char(b'@') {
+            self.toggle_midi(c, d);
             return true;
         }
         if matches!(key, Char(b'<' | b'>')) {
@@ -835,6 +845,9 @@ impl Editor {
             }
         );
         if self.order.is_none() && self.tempo.is_none() && !self.rec.active() {
+            if self.confirm.is_none() {
+                self.draw_midi(c, d);
+            }
             c.fill_row_bg(22, BLACK);
             for (col, width, name) in [
                 (

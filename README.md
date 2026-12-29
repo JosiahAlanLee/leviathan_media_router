@@ -251,6 +251,28 @@ python3 scripts/vm_media_router.py --accel kvm --canvas-test
 
 The test drives the rendered board with simulated clicks, a drag and state changes. It verifies guest replies, checks that muting all eight lanes silences the WAV and that audio returns, and saves `target/uefi/test/canvas.png`. The strict timing check still fails on any underrun or missed deadline. Use `--smoke` for a functional check only.
 
+## AMD analog audio and USB MIDI
+
+The offline l14-sse2 and workstation-release builds include an experimental AMD HD Audio path for controller `1022:15e3` with external analog headphones or line out. The monitor starts muted on AMD. See [controller limits and DMA teardown](docs/offline-dma.md). The controller and codec on each physical board still need verification.
+
+Connect a class-compliant USB MIDI 1.0 keyboard before boot. The firmware must expose its MIDIStreaming interface through USB I/O. The first available interface on alternate setting 0 with a compatible bulk IN endpoint is used. The tracker listens to cable 0, all channels. It never selects a new USB configuration or sends MIDI. A transfer failure disables input for that boot. Firmware bulk reads request a 1 ms timeout at intervals of at least 4 ms. Firmware can take longer.
+
+- **LIVE** is the default. Play the selected tracker or piano roll lane without changing the score. One incoming note sounds at a time. The newest note takes priority, even during playback. A matching note-off, zero-velocity note-on, or a 30-second hold limit releases the gate. While stopped, the monitor allows up to half a second of release. Escape, CC 120/123 with value zero or MIDI system reset clears the live override.
+- **STEP** is available via **@** or the MIDI label on the right of the message row. Stop playback first. Each note-on writes pitch and velocity, keeps the cell's timing and locks, and advances the edit cursor using the tracker step size. A and F undo and redo. F2 saves after release and silence. During playback, input is always live only.
+- No MIDI output, clock sync, hotplug rescan or polyphonic keyboard mapping is implemented. Menus, dialogs and WAV recording suppress new MIDI notes. If input is absent, check the numbered USB boot log for `USB MIDI`.
+
+### QEMU checks
+
+Build l14-sse2 first. Use KVM, OVMF, mtools and QEMU with usb-redir support. The tests run with a disposable FAT image and a WAV sink.
+
+```sh
+bash scripts/test_hardware.sh intel
+bash scripts/test_hardware.sh midi
+bash scripts/sim-hda.sh
+```
+
+The MIDI test uses a local Unix socket and a simulated bulk input endpoint. It checks live audition, pitches, velocities, undo/redo, both saved score checksums, stereo playback and device release. The AMD simulation substitutes the PCI identity at the two read sites in a separate unsigned test build. It exercises discovery, ownership, codec routing, playback and teardown on QEMU's Intel HDA model. The simulation does not validate physical AMD timing or codec quirks. Never install the simulation image on hardware.
+
 ## Restricted workstation release candidate
 
 The `workstation-release` build boots directly into the tracker with the monitor at 0%. Keep headphones disconnected during diagnosis. F3 requests power off. F10 confirms within five seconds and any other key cancels. Outside the prompt F10 pastes. Finish or cancel recording and order editing before shutdown. Escape cancels order editing or recording and otherwise stops following the playhead. Save first with F2. F4 twice restores a score, F5 loops, Space toggles transport and P records a stereo take before monitor gain. Backslash cuts monitor audio until reboot.

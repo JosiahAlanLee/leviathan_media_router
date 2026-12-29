@@ -1,13 +1,21 @@
 # Offline HDA ownership and DMA shutdown
 
-This applies to the offline laptop builds, including `workstation-release`. The network router and post-ExitBootServices hardware profile use different lifecycles. The implementation depends on working boot services, a conforming PCI I/O protocol and accessible Intel HDA registers.
+This applies to the offline laptop builds, including `workstation-release`. The network router and post-ExitBootServices hardware profile use different lifecycles. The implementation depends on working boot services, a conforming PCI I/O protocol and accessible HD Audio registers.
 
 ## Acquisition
 
-1. The laptop probe filters Intel IDs and classes in [laptop_audio_supported](../src/hda.rs). The USB app requests PCI I/O with BY_DRIVER on the selected handle. It does not request EXCLUSIVE or evict a driver. No claim means silent editing.
+1. The laptop probe filters Intel and AMD IDs and classes in [laptop_audio_supported](../src/hda.rs). The USB app requests PCI I/O with BY_DRIVER on the selected handle. It does not request EXCLUSIVE or evict a driver. No claim means silent editing.
 2. The [PCI lease](../src/snp_qemu_boot/laptop/dma.rs) rechecks the ID and class and compares BAR0 against the firmware memory descriptor. Direct accesses require a matching page-aligned base, no host translation and at least 16 KiB. PCI bus mastering must read back disabled before register setup. The controller must enter reset before acquisition continues.
 3. The lease keeps the host pointer, page count and mapping token together. It requires a complete 16 KiB common buffer with page-aligned addresses and a device range below 4 GiB. Firmware may translate the DMA address. The mapping by itself makes no claim about IOMMU isolation.
 4. The app enables bus mastering only after the preceding checks and verifies the PCI command register before codec probing. Failed setup uses the same terminal cleanup as an active controller.
+
+## Experimental AMD analog audio
+
+The workstation accepts AMD `1022:15e3` class `040300` only ([Linux HDA reference](https://codebrowser.dev/linux/linux/sound/hda/controllers/intel.c.html#2617)). It excludes the [MSI subsystem 1462:ee59](https://codebrowser.dev/linux/linux/sound/hda/controllers/intel.c.html#2078), separate ACP and display functions, and keeps the Bay Trail PCI workaround Intel-only. It rechecks the PCI identity after claiming the handle. Audio starts at 0% monitor gain even on the development build.
+
+The initial AMD path permits a Realtek codec or the QEMU output codec. It requires an external line-out or headphone pin with a discovered connection to an analog stereo DAC. No speaker, HDMI, unknown codec or speculative first-input fallback is enabled. Unsupported topologies retain silent editing. The existing SILENT.TXT opt-out skips controller setup altogether.
+
+This is a compatibility candidate. A matching controller ID alone cannot verify board routing, codec quirks or DMA timing. Stock QEMU models Intel HDA. Even with an AMD PCI identity fixture its controller behavior remains emulated. Record controller, codec and teardown logs and check analog output on authorized hardware before claiming support for a specific machine.
 
 ## Terminal cleanup
 
