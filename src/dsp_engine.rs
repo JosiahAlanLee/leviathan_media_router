@@ -25,6 +25,7 @@ use crate::router::{
     MIN_BPM_TENTHS, PAN_MAX_MILLIS, PAN_MIN_MILLIS, SEND_MAX_MILLIS,
 };
 
+pub(crate) mod automation;
 pub(crate) mod fx;
 mod live;
 mod meter;
@@ -49,6 +50,7 @@ const HIST_BIN_WIDTH_PERMILLE: u32 = 125;
 pub struct BareMetalDspEngine {
     pub(crate) player: SongPlayer,
     pub(crate) patterns: Box<[Pattern; BOOT_PATTERN_COUNT]>,
+    pub(crate) curves: alloc::vec::Vec<automation::Bank>,
     rack: Box<SynthRack>,
     live: live::LiveInput,
     pub(crate) fx: fx::Settings,
@@ -163,6 +165,7 @@ impl BareMetalDspEngine {
         Self {
             player,
             patterns,
+            curves: alloc::vec![Default::default();BOOT_PATTERN_COUNT],
             rack,
             live: Default::default(),
             fx: Default::default(),
@@ -302,7 +305,10 @@ impl BareMetalDspEngine {
         let samples = CaptureSamples::default();
         let pattern_slice = self.patterns.as_slice();
 
-        for slot in out_pcm.iter_mut() {
+        let mut saved = [None; 8];
+        let mut previous = None;
+        let mut previous_row = 0;
+        for (sample, slot) in out_pcm.iter_mut().enumerate() {
             let (mut cv, retrigger) = self.player.step_sample(pattern_slice);
             // Count pattern starts, including repeated IDs. Suppress the first
             // sample of the next pass but let the synth release its tails.
@@ -337,6 +343,23 @@ impl BareMetalDspEngine {
                 self.local_word = None;
             }
 
+            // Match the player's swung boundaries, including launches inside this buffer.
+            let current = (cv.run_v > 2.5 && self.curves[cv.score_pattern].active())
+                .then_some(cv.score_pattern);
+            if current != previous && previous.is_some() {
+                automation::restore(&mut self.rack, &mut saved);
+            }
+            if let Some(i) = current {
+                if current != previous || retrigger || sample % 16 == 0 || cv.row != previous_row {
+                    let p = &pattern_slice[i];
+                    let start = p.row_fraction(cv.row);
+                    let phase = ((cv.beat - cv.score_pattern_start) / p.duration_beats()) as f32;
+                    let t = ((phase - start) / (p.row_fraction(cv.row + 1) - start)).clamp(0., 1.);
+                    self.curves[i].apply(&mut self.rack, &mut saved, cv.row, t);
+                }
+            }
+            previous_row = cv.row;
+            previous = current;
             self.live.apply(&mut cv);
             let ((left, right), _) =
                 self.rack
@@ -354,6 +377,9 @@ impl BareMetalDspEngine {
             }
         }
 
+        if previous.is_some() {
+            automation::restore(&mut self.rack, &mut saved);
+        }
         self.live.tick();
         let peaks = self.rack.master_peaks();
         self.meter.push(peaks);

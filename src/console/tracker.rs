@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
+mod automation;
 mod block;
 mod browser;
 mod desk;
@@ -45,6 +46,7 @@ enum Clip {
 
 #[derive(Debug, Default)]
 pub struct Editor {
+    automation: automation::Panel,
     history: History,
     mouse: mouse::Mouse,
     midi_present: bool,
@@ -375,6 +377,7 @@ impl Editor {
                         continue;
                     }
 
+                    d.curves[i] = Default::default();
                     let pat = &mut d.patterns[i];
 
                     for lane in &mut pat.lanes {
@@ -396,13 +399,14 @@ impl Editor {
             }
 
             F9 => {
-                self.clipboard = Some(Clip::Pattern(PatternData::capture(&d.patterns[p])));
+                self.clipboard = Some(Clip::Pattern(PatternData::capture_full(d, p)));
                 self.copied = Some(p);
                 self.msg = "Pattern copied";
             }
             F10 => {
                 if let Some(Clip::Pattern(clip)) = &self.clipboard {
                     clip.paste(&mut d.patterns[p]);
+                    d.curves[p] = clip.curves.clone();
                     d.player.invalidate_pattern_timing(p);
                     self.msg = "Pattern pasted";
                 } else {
@@ -895,6 +899,10 @@ impl Editor {
             text!(y, x, main, SELECT, " MIXER ");
         }
         self.draw_mix(c, d);
+        if self.has_panel(c) {
+            self.draw_panel(c, d);
+            return;
+        }
         if selection.is_some() {
             text!(
                 25,

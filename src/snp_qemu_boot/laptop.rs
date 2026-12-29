@@ -679,6 +679,9 @@ pub(super) unsafe fn run(
                 tracker.suppress_pointer(left, right);
             }
         }
+        if !off && check_start.is_none() {
+            tracker.tick_automation(&mut console, &mut dsp);
+        }
         if let Some(key) = tracker
             .take_file_key()
             .or_else(|| unsafe { poll_con_in_key(input) })

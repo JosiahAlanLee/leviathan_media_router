@@ -34,6 +34,7 @@ impl Editor {
     }
 
     pub fn cancel_drag(&mut self) {
+        self.automation = Default::default();
         self.mouse.drag = None;
         self.desk.drag = None;
         if let Some(p) = &mut self.picker {
@@ -82,6 +83,9 @@ impl Editor {
             if press && left {
                 self.files.click(x, y, c);
             }
+            return;
+        }
+        if self.panel_pointer(c, d, x, y, press, buttons) {
             return;
         }
         if press {
