@@ -3,6 +3,7 @@
 mod block;
 mod browser;
 mod history;
+mod instruments;
 mod mixer;
 mod mouse;
 mod roll;
@@ -44,6 +45,7 @@ pub struct Editor {
     history: History,
     mouse: mouse::Mouse,
     files: browser::Files,
+    picker: Option<instruments::Picker>,
     rec: crate::recorder::Recorder,
     open: bool,
     follow: bool,
@@ -112,6 +114,20 @@ impl Editor {
         c: &mut WorkstationConsole,
     ) -> bool {
         self.cancel_drag();
+        if self.picker.is_some() {
+            self.instrument_key(c, d, key);
+            return true;
+        }
+        if key == Char(b'?')
+            && self.open
+            && !self.browsing()
+            && !self.rec.active()
+            && self.order.is_none()
+            && self.tempo.is_none()
+        {
+            self.open_instruments(c, d, self.lane);
+            return true;
+        }
         if self.browsing()
             || (self.open
                 && key == Char(b'`')
@@ -480,6 +496,10 @@ impl Editor {
 
     pub fn draw(&mut self, c: &mut WorkstationConsole, d: &Dsp, timing: AudioTiming) {
         c.ui_dirty = false;
+        if let Some(picker) = self.picker {
+            picker.draw(c, d);
+            return;
+        }
         if self.browsing() {
             self.files.draw(c);
             return;
@@ -815,6 +835,18 @@ impl Editor {
             );
             let (x, y) = browser::button(c);
             text!(y, x, main, SELECT, " FILES ");
+            let (x, y) = instruments::button(c);
+            if y == 0 {
+                c.put_str(0, 14, 8, "        ", main, BLACK);
+            }
+            c.put_str(
+                y,
+                x,
+                instruments::LABEL.len(),
+                instruments::LABEL,
+                main,
+                BAR,
+            );
         }
         self.draw_mix(c, d);
         if selection.is_some() {

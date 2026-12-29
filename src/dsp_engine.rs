@@ -211,6 +211,12 @@ impl BareMetalDspEngine {
     }
 
     #[inline]
+    pub(crate) fn lane_patch(&self, lane: usize) -> LanePatch {
+        self.rack.lane_patch(lane)
+    }
+    pub(crate) fn replace_lane_patch(&mut self, lane: usize, patch: LanePatch) {
+        self.rack.set_lane_patch(lane, patch);
+    }
     pub fn lane_machine(&self, lane: usize) -> Option<MachineKind> {
         if lane < NUM_LANES {
             Some(self.rack.lane_patch(lane).machine)

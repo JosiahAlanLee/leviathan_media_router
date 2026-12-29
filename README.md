@@ -145,6 +145,10 @@ Each note move is one undo step. A move to another occupied step is refused. Rel
 
 The workstation accepts UEFI Simple Pointer input. For an unclaimed HID boot mouse it can also request interrupt reports via firmware USB I/O. It leaves bound devices alone and cancels its subscription on shutdown. Attach peripherals before boot and leave them connected for the session. Hot-plug, absolute tablets, wheel input and extra buttons are outside this implementation.
 
+**Instruments.** Click a tracker lane header, or use **INSTRUMENTS** or **?** in either editor. Pick a lane on the left and a machine by name. The star marks the current patch. Select **Apply** to load calibrated defaults for this lane across all patterns. **Cancel** or Esc discards the pending choice. The same machine retains its existing patch. Notes, parameter locks and mixer settings remain in place. Locks use the new machine’s parameter meanings. A/F undo and redo the full patch change. F2 saves the assignment with the score after closing the picker.
+
+Use 0–7 for lanes, arrows or Home/End to select, Page Up/Down on compact displays, and Enter to apply. The normal 116×40 view shows all 38 machines and eight parameter values. Selection is silent until applied. OtisKit has no loaded kit, and external sample memory is unavailable. Run `ALL_MACHINES=1 bash scripts/test_tracker_instruments.sh` after building l14-sse2 to check assignments in QEMU.
+
 **Editor colors.** The tracker, piano roll and file manager share a CrunchBang-inspired charcoal theme. Slate blue marks the selection. Sand marks the active corner of a block, the pitch cursor and parameter locks. The piano roll draws the current lane in pale blue and other lanes as thin gray lines. Sage follows playback and lights the stereo meters. Amber and red mark high levels and clipping.
 
 **Mix levels.** Use Left/Right in the tracker or Page Up/Down in the piano roll to select a lane. The gain controls affect that lane across the score, support A/F undo and redo, and save with F2. The monitor keys only affect headphone playback.

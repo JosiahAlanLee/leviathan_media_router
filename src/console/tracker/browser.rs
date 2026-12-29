@@ -275,7 +275,7 @@ impl Files {
 
 impl Editor {
     pub fn browsing(&self) -> bool {
-        self.files.open
+        self.files.open || self.picker.is_some()
     }
     pub fn take_file_key(&mut self) -> Option<ConsoleKey> {
         self.files.pending.take()
