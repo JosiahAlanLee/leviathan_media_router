@@ -221,14 +221,13 @@ pub const fn classify_hda_pci_role(
     }
 }
 
-/// Only probe known Intel controllers in the offline USB profile. The HP
+/// Probe only explicitly supported controller/class pairs. The HP
 /// exposes Bay Trail HD Audio (0f04), distinct from its LPE DSP (0f28).
 pub const fn laptop_audio_supported(vendor: u16, device: u16, base: u8, sub: u8) -> bool {
-    vendor == 0x8086
-        && base == PCI_CLASS_MULTIMEDIA
-        && match device {
-            0x0f04 | 0x2668 => sub == PCI_SUBCLASS_HDA,
-            0x51c8 | 0x51ca => matches!(sub, PCI_SUBCLASS_HDA | PCI_SUBCLASS_AUDIO_DSP),
+    base == PCI_CLASS_MULTIMEDIA
+        && match (vendor, device) {
+            (0x8086, 0x0f04 | 0x2668) | (0x1022, 0x15e3) => sub == PCI_SUBCLASS_HDA,
+            (0x8086, 0x51c8 | 0x51ca) => matches!(sub, PCI_SUBCLASS_HDA | PCI_SUBCLASS_AUDIO_DSP),
             _ => false,
         }
 }
@@ -455,6 +454,29 @@ pub struct HdaPciCandidate {
 }
 
 impl HdaPciCandidate {
+    pub const fn amd_analog(&self) -> bool {
+        self.vendor_id == 0x1022
+            && self.device_id == 0x15e3
+            && self.base_class == 4
+            && self.sub_class == 3
+    }
+
+    /// Recheck the selected function against fresh PCI config reads before any writes.
+    pub fn matches_laptop_config(&self, id: u32, class: u32) -> bool {
+        self.selected
+            && self.vendor_id == id as u16
+            && self.device_id == (id >> 16) as u16
+            && self.base_class == (class >> 24) as u8
+            && self.sub_class == (class >> 16) as u8
+            && laptop_audio_supported(
+                self.vendor_id,
+                self.device_id,
+                self.base_class,
+                self.sub_class,
+            )
+            && (!self.amd_analog() || class & 0xff00 == 0)
+    }
+
     pub const fn empty() -> Self {
         Self {
             bdf: PciBdf::new(0, 0, 0, 0),
@@ -1584,6 +1606,28 @@ pub enum HdaError {
     NoDacFound,
 }
 
+// Initial AMD scope: Realtek analog HD Audio or the emulated QEMU output codec.
+// Do not configure an unknown link partner or a failed vendor-ID read.
+fn amd_codec(id: u32) -> bool {
+    matches!(id, 0x10ec_0001..=0x10ec_fffe | 0x1af4_0012)
+}
+
+// Require an external line-out or headphone jack with a known analog route.
+// Do not use an unconnected pin, internal speakers, a microphone or fallback index 0.
+fn amd_output(config: u32, route: Option<(usize, u8, HdaMuxPathKind)>) -> bool {
+    config != 0
+        && config >> 30 == 0
+        && matches!((config >> 20) & 15, 0 | 2)
+        && matches!(
+            route,
+            Some((
+                _,
+                _,
+                HdaMuxPathKind::DirectAnalogDac | HdaMuxPathKind::DacFedNode
+            ))
+        )
+}
+
 /// Active polled Intel HDA 48 kHz 16-bit stereo output controller.
 #[derive(Debug)]
 pub struct HdaController {
@@ -1669,8 +1713,24 @@ impl HdaController {
     pub unsafe fn prepare(
         bar0: usize,
         dma: HdaDmaLayout,
+        delay_us: impl FnMut(u64),
+    ) -> Result<Self, HdaError> {
+        // SAFETY: forwarded from caller.
+        unsafe { Self::prepare_for_controller(bar0, dma, None, delay_us) }
+    }
+
+    /// Apply controller-specific analog routing for a validated workstation lease.
+    ///
+    /// # Safety
+    /// Same mapping and lifetime requirements as prepare(). The candidate must
+    /// correspond to the claimed PCI function.
+    pub unsafe fn prepare_for_controller(
+        bar0: usize,
+        dma: HdaDmaLayout,
+        candidate: Option<&HdaPciCandidate>,
         mut delay_us: impl FnMut(u64),
     ) -> Result<Self, HdaError> {
+        let amd = candidate.is_some_and(HdaPciCandidate::amd_analog);
         // Zero all DMA pages before touching hardware pointers.
         // SAFETY: Caller guarantees HDA_DMA_PAGES contiguous 4 KiB physical pages at `dma.phys_base`.
         unsafe {
@@ -1819,12 +1879,18 @@ impl HdaController {
             let n_cod = ctl.topology.codec_count as usize;
             for c_idx in 0..n_cod {
                 let entry = ctl.topology.codecs[c_idx];
-                if entry.is_hdmi != allow_hdmi {
+                if entry.is_hdmi != allow_hdmi || (amd && !amd_codec(entry.vendor_device_id)) {
                     continue;
                 }
                 // SAFETY: CORB/RIRB initialized and running.
                 if unsafe {
-                    ctl.configure_codec_afg(entry.cad, entry.vendor_device_id, c_idx, &mut delay_us)
+                    ctl.configure_codec_afg(
+                        entry.cad,
+                        entry.vendor_device_id,
+                        c_idx,
+                        amd,
+                        &mut delay_us,
+                    )
                 }
                 .is_ok()
                 {
@@ -2187,6 +2253,7 @@ impl HdaController {
         cad: u8,
         vendor_device_id: u32,
         codec_slot: usize,
+        amd: bool,
         delay_us: &mut impl FnMut(u64),
     ) -> Result<(), HdaError> {
         #[derive(Clone, Copy)]
@@ -2222,11 +2289,14 @@ impl HdaController {
         }
 
         let jack_only = hp15_headphones(vendor_device_id, subsys_id);
+        if amd && jack_only {
+            return Err(HdaError::NoDacFound);
+        }
         // Power AFG to D0 (`SET_POWER_STATE = 0x705_00`), assert AFG-level external
         // amplifier power (`SET_EAPD_BTLENABLE = 0x70C_02`), and query default Output/Input Amp Caps.
         // SAFETY: CORB/RIRB live.
         let _ = unsafe { self.cmd(cad, afg_nid, 0x70500, delay_us) };
-        if !jack_only {
+        if !jack_only && !amd {
             let _ = unsafe { self.cmd(cad, afg_nid, 0x70c02, delay_us) };
         }
         delay_us(if jack_only { 10_000 } else { 100 });
@@ -2258,6 +2328,10 @@ impl HdaController {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            if amd && (wcap & 0x0200 != 0 || (wcap >> 20 & 15 == 0 && wcap & 1 == 0)) {
+                // Never include digital widgets or mono converters in the AMD route graph.
+                continue;
+            }
             if disc_n < discovered.len() {
                 discovered[disc_n] = WidgetInfo { nid, wcap };
                 disc_n += 1;
@@ -2347,6 +2421,9 @@ impl HdaController {
                         &analog_dac_mask,
                         &dac_fed_mask,
                     ) {
+                        if amd && !nid_mask_contains(&dac_fed_mask, target_nid) {
+                            continue;
+                        }
                         sel_pair = Some((sel_idx as u8, target_nid));
                         let _ = unsafe { self.cmd(cad, nid, 0x70100 | (sel_idx as u32), delay_us) };
                         if nid_mask_contains(&dac_fed_mask, target_nid) {
@@ -2365,7 +2442,7 @@ impl HdaController {
                                 )
                             };
                         }
-                    } else if hop == 1 && in_amp {
+                    } else if !amd && hop == 1 && in_amp {
                         let in_gain =
                             unsafe { self.unity_in_amp_gain(cad, nid, afg_in_amp_cap, delay_us) };
                         let _ = unsafe { self.cmd(cad, nid, 0x37000 | in_gain, delay_us) };
@@ -2380,7 +2457,7 @@ impl HdaController {
                     if hop == 1 && in_amp {
                         let in_gain =
                             unsafe { self.unity_in_amp_gain(cad, nid, afg_in_amp_cap, delay_us) };
-                        let unmute_slots = if jack_only {
+                        let unmute_slots = if jack_only || amd {
                             conn_len.min(8)
                         } else {
                             conn_len.max(4).min(8)
@@ -2474,6 +2551,9 @@ impl HdaController {
                     &analog_dac_mask,
                     &dac_fed_mask,
                 );
+                if amd && !amd_output(def_cfg, route_opt) {
+                    continue;
+                }
                 if let Some((sel_idx, _, _)) = route_opt {
                     let _ = unsafe { self.cmd(cad, nid, 0x70100 | (sel_idx as u32), delay_us) };
                 }
@@ -2500,7 +2580,7 @@ impl HdaController {
                 } else {
                     pin_ctl
                 };
-                let eapd = !jack_only;
+                let eapd = !jack_only && (!amd || pin_cap & (1 << 16) != 0);
                 if eapd {
                     let _ = unsafe { self.cmd(cad, nid, 0x70c02, delay_us) };
                 }
@@ -2560,6 +2640,9 @@ impl HdaController {
             }
         }
 
+        if amd && pins == 0 {
+            return Err(HdaError::NoDacFound);
+        }
         self.dac_count = dacs;
         self.pin_count = pins;
         self.afg_out_amp_cap = afg_amp_cap;
@@ -2969,6 +3052,61 @@ mod tests {
             (0x21, 0x43211040),
         ] {
             assert!(!hp15_jack(n, d));
+        }
+    }
+
+    #[test]
+    fn amd_lease_requires_exact_analog_identity() {
+        let candidate = HdaPciCandidate {
+            selected: true,
+            vendor_id: 0x1022,
+            device_id: 0x15e3,
+            base_class: 4,
+            sub_class: 3,
+            ..HdaPciCandidate::empty()
+        };
+        assert!(candidate.matches_laptop_config(0x15e3_1022, 0x0403_00ff));
+        for id in [0x15e3_8086, 0x15e3_1002, 0x1640_1022, 0x2668_8086] {
+            assert!(!candidate.matches_laptop_config(id, 0x0403_0000));
+        }
+        for class in [0x0403_0100, 0x0401_0000, 0x0203_0000] {
+            assert!(!candidate.matches_laptop_config(0x15e3_1022, class));
+        }
+        for id in [0x15e2, 0x1637, 0x1640, 0x780d, 0x2668] {
+            assert!(!laptop_audio_supported(0x1022, id, 4, 3));
+        }
+        assert!(!laptop_audio_supported(0x1022, 0x15e3, 4, 1));
+        assert!(!laptop_audio_supported(0x1002, 0x15de, 4, 3));
+    }
+
+    #[test]
+    fn amd_requires_a_known_codec_and_routed_external_jack() {
+        for id in [0x10ec_0256, 0x10ec_0897, 0x1af4_0012] {
+            assert!(amd_codec(id));
+        }
+        for id in [
+            0,
+            u32::MAX,
+            0x10ec_ffff,
+            0x1002_aa01,
+            0x8086_280b,
+            0x10de_009a,
+        ] {
+            assert!(!amd_codec(id));
+        }
+        let direct = Some((0, 2, HdaMuxPathKind::DirectAnalogDac));
+        assert!(amd_output(0x0000_4010, direct));
+        assert!(amd_output(
+            0x0221_4010,
+            Some((0, 2, HdaMuxPathKind::DacFedNode))
+        ));
+        assert!(!amd_output(0x0221_4010, None));
+        assert!(!amd_output(
+            0x0221_4010,
+            Some((0, 2, HdaMuxPathKind::FallbackIndex0))
+        ));
+        for config in [0, 0x4021_4010, 0x8021_4010, 0x0010_0010, 0x00a0_0010] {
+            assert!(!amd_output(config, direct));
         }
     }
 

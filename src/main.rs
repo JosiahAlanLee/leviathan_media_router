@@ -307,7 +307,7 @@ pub mod snp_qemu_boot {
         let mut sink = Sink { usb_file };
         if LAPTOP {
             sink.log(format_args!(
-                "[LEV-EFI] BEGIN Leviathan offline USB tracker v0.2 (Intel HDA incl. 0f04)"
+                "[LEV-EFI] BEGIN Leviathan offline USB tracker v0.2 (Intel / AMD HDA)"
             ));
         } else {
             sink.log(format_args!(

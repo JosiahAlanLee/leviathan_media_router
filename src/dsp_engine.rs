@@ -26,6 +26,7 @@ use crate::router::{
 };
 
 pub(crate) mod fx;
+mod live;
 mod meter;
 mod project;
 
@@ -49,6 +50,7 @@ pub struct BareMetalDspEngine {
     pub(crate) player: SongPlayer,
     pub(crate) patterns: Box<[Pattern; BOOT_PATTERN_COUNT]>,
     rack: Box<SynthRack>,
+    live: live::LiveInput,
     pub(crate) fx: fx::Settings,
     channels: [LaneChannel; NUM_LANES],
     /// Exact integer milli-units `[level, pan, delay_send, fx_send]` per lane for
@@ -162,6 +164,7 @@ impl BareMetalDspEngine {
             player,
             patterns,
             rack,
+            live: Default::default(),
             fx: Default::default(),
             channels,
             channel_millis,
@@ -334,6 +337,7 @@ impl BareMetalDspEngine {
                 self.local_word = None;
             }
 
+            self.live.apply(&mut cv);
             let ((left, right), _) =
                 self.rack
                     .render_session_with_lan_word(&cv, &samples, None, &mut [], remote_word);
@@ -350,6 +354,7 @@ impl BareMetalDspEngine {
             }
         }
 
+        self.live.tick();
         let peaks = self.rack.master_peaks();
         self.meter.push(peaks);
         self.rack.clear_master_peaks();

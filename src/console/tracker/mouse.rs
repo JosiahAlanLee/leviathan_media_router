@@ -22,6 +22,11 @@ fn roll_target(roll: &roll::Roll, cols: usize, x: usize, y: usize) -> Option<(us
     (step < 16).then_some((step, roll.low + 15 - (y - 4) as u8))
 }
 
+impl Mouse {
+    pub(super) fn pressed(&self) -> bool {
+        self.buttons != 0
+    }
+}
 impl Editor {
     pub fn suppress_pointer(&mut self, left: bool, right: bool) {
         self.cancel_drag();
@@ -85,6 +90,14 @@ impl Editor {
             self.msg = "";
             c.ui_dirty = true;
             if left {
+                if self.midi_present
+                    && y == 21
+                    && c.cols >= 64
+                    && (c.cols - 18..c.cols - 1).contains(&x)
+                {
+                    self.toggle_midi(c, d);
+                    return;
+                }
                 let (mx, my) = desk::button(c);
                 if y == my && (mx..mx + 7).contains(&x) {
                     self.show_desk(c);

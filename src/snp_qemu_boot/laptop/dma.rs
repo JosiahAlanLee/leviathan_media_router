@@ -118,19 +118,16 @@ impl<'a> Lease<'a> {
     pub(super) fn configure(
         &mut self,
         bar: u64,
-        expected: u16,
+        expected: &leviathan_efi::hda::HdaPciCandidate,
         sink: &mut Sink,
     ) -> Option<HdaDmaLayout> {
         let id = self.read(2, 0)?;
         let class = self.read(2, 8)?;
-        if (id >> 16) as u16 != expected
-            || !leviathan_efi::hda::laptop_audio_supported(
-                id as u16,
-                expected,
-                (class >> 24) as u8,
-                (class >> 16) as u8,
-            )
-        {
+        if !expected.matches_laptop_config(id, class) || expected.bar0_phys != bar {
+            return None;
+        }
+        // Linux's HDA denylist includes this MSI board despite a matching AMD ID.
+        if expected.amd_analog() && self.read(2, 0x2c)? == 0xee59_1462 {
             return None;
         }
         let pci = self.pci;
@@ -171,7 +168,7 @@ impl<'a> Lease<'a> {
         if !self.idle() {
             return None;
         }
-        if expected == 0x0f04 {
+        if id == 0x0f04_8086 {
             let old = self.read(1, 0x78)?;
             if old == 0xffff {
                 return None;

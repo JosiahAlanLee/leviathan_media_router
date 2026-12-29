@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Offline UEFI workstation for supported Intel laptops. Services and the boot volume
+// Offline UEFI workstation for supported Intel and AMD systems. Services and the boot volume
 // remain owned by firmware. No SNP, ECAM walk, or IOMMU takeover.
 use super::*;
 use leviathan_efi::console::{tracker::Editor, ConsoleKey};
@@ -206,6 +206,7 @@ fn with_disk(
 }
 
 mod dma;
+mod midi;
 #[cfg(target_os = "uefi")]
 pub(super) use dma::panic_stop;
 
@@ -236,15 +237,14 @@ unsafe fn audio<'a>(
     let expected = scan
         .candidates
         .iter()
-        .find(|c| c.selected && c.bar0_phys == bar)?
-        .device_id;
+        .find(|c| c.selected && c.bar0_phys == bar)?;
     let Some(mut lease) = (unsafe { dma::Lease::claim(bs, image, handle) }) else {
         sink.log(format_args!("HDA PCI claim unavailable, staying silent"));
         return None;
     };
     let card = lease
         .configure(bar, expected, sink)
-        .and_then(|layout| unsafe { prepare_audio(bs, sink, bar, scan, layout) });
+        .and_then(|layout| unsafe { prepare_audio(bs, sink, expected, scan, layout) });
     match card {
         Some(card) => Some(Audio { card, lease }),
         None => {
@@ -258,15 +258,20 @@ unsafe fn audio<'a>(
 unsafe fn prepare_audio(
     bs: &EfiBootServices,
     sink: &mut Sink,
-    bar: u64,
+    expected: &leviathan_efi::hda::HdaPciCandidate,
     scan: HdaPciScanReport,
     dma: HdaDmaLayout,
 ) -> Option<HdaController> {
     sink.log(format_args!("HDA starting codec probe"));
     let mut hda = match unsafe {
-        HdaController::prepare(bar as usize, dma, |us| {
-            let _ = (bs.stall)(us as usize);
-        })
+        HdaController::prepare_for_controller(
+            expected.bar0_phys as usize,
+            dma,
+            Some(expected),
+            |us| {
+                let _ = (bs.stall)(us as usize);
+            },
+        )
     } {
         Ok(v) => v,
         Err(e) => {
@@ -274,6 +279,13 @@ unsafe fn prepare_audio(
             return None;
         }
     };
+    if expected.amd_analog() {
+        let t = hda.topology();
+        sink.log(format_args!(
+            "AMD HDA analog codec={:#010x} external_pins={}",
+            t.active_vendor_device_id, t.pin_total
+        ));
+    }
     hda.set_pci_scan_report(scan);
     #[cfg(not(feature = "workstation-release"))]
     {
@@ -407,6 +419,7 @@ pub(super) unsafe fn run(
                 .any(|e| e.name().eq_ignore_ascii_case("SILENT.TXT"))
         })
         .unwrap_or(true);
+    let mut midi = unsafe { midi::Input::new(bs, image, sink) };
     let mut mouse = unsafe { pointer::Mouse::new(bs, image, sink) };
     let mut hda = if skip {
         sink.log(format_args!("Skipping audio probe"));
@@ -440,13 +453,21 @@ pub(super) unsafe fn run(
         console.reload_browser(vol);
     }
     tracker.start_workstation(&mut dsp, vol);
+    tracker.midi_available(midi.active(), &mut console);
     let hp = hda.as_ref().is_some_and(|c| {
         leviathan_efi::hda::hp15_headphones(
             c.topology().active_vendor_device_id,
             c.topology().active_subsystem_id,
         )
     });
-    let mut gain = if RELEASE || hp { 0u8 } else { 4 };
+    let amd = hda.as_ref().is_some_and(|c| {
+        c.topology()
+            .pci
+            .candidates
+            .iter()
+            .any(|p| p.selected && p.amd_analog())
+    });
+    let mut gain = if RELEASE || hp || amd { 0u8 } else { 4 };
     let mut jack_open = false;
     let mut opens = 0u32;
     let mut closes = 0u32;
@@ -493,7 +514,7 @@ pub(super) unsafe fn run(
     loop {
         let was_ringing = ringing != 0;
         let mut render = |pcm: &mut [[i16; 2]; HDA_QUANTUM_FRAMES]| {
-            let playing = dsp.playing();
+            let playing = dsp.playing() || dsp.midi_monitor();
             started |= playing;
             let testing = !playing && check_pos < CHECK_FRAMES;
             if playing {
@@ -599,8 +620,12 @@ pub(super) unsafe fn run(
                 dsp.record_quantum_duration_us(us);
             }
         }
-        let busy =
-            hda.is_some() && (dsp.playing() || check_start.is_some() || ringing != 0 || jack_open);
+        let mut busy = hda.is_some()
+            && (dsp.playing()
+                || dsp.midi_monitor()
+                || check_start.is_some()
+                || ringing != 0
+                || jack_open);
         if !busy && tracker.take_pending() {
             with_disk(
                 hda.as_deref_mut(),
@@ -622,6 +647,26 @@ pub(super) unsafe fn run(
             off = false;
             tracker.power_prompt(&mut console, false);
         }
+        // Service firmware USB outside the timed renderer. Deliver at most one event
+        // after a rendered block so a packed Note On and Off get distinct gates.
+        if n > 0 || hda.is_none() {
+            if let Some(event) = midi.poll(now) {
+                match event {
+                    midi::Event::NoteOn {
+                        channel,
+                        note,
+                        velocity,
+                    } if !off && check_start.is_none() => {
+                        tracker.midi_input(&mut console, &mut dsp, channel, note, velocity)
+                    }
+                    midi::Event::NoteOn { .. } => {}
+                    midi::Event::NoteOff { channel, note } => dsp.midi_off(channel, note),
+                    midi::Event::AllOff => dsp.midi_silence(),
+                }
+                tracker.midi_available(midi.active(), &mut console);
+            }
+        }
+        busy |= hda.is_some() && dsp.midi_monitor();
         let pointer_event = mouse.poll(now, &mut tracker);
         if let Some((dx, dy, left, right)) = pointer_event {
             #[cfg(not(feature = "workstation-release"))]
@@ -651,6 +696,7 @@ pub(super) unsafe fn run(
                         continue;
                     }
                 } else if key == ConsoleKey::F3 && tracker.can_power_off() {
+                    dsp.midi_silence();
                     off = true;
                     power_deadline = now.saturating_add(5_000_000);
                     tracker.power_prompt(&mut console, true);
@@ -697,6 +743,7 @@ pub(super) unsafe fn run(
                             && tracker.visible()
                             && !tracker.browsing()
                             && !dsp.playing()
+                            && !dsp.midi_monitor()
                             && hda.is_some() =>
                     'check: {
                         // Require a quiet interval between presses, including EFI auto-repeat.
@@ -790,7 +837,8 @@ pub(super) unsafe fn run(
             check_pos = CHECK_FRAMES;
         }
         if hp && hda.is_some() {
-            let want_open = gain != 0 && (dsp.playing() || check_start.is_some());
+            let want_open =
+                gain != 0 && (dsp.playing() || dsp.midi_monitor() || check_start.is_some());
             if want_open != jack_open {
                 let card = hda.as_mut().unwrap();
                 if card
@@ -877,6 +925,7 @@ pub(super) unsafe fn run(
         saved_xruns = card.xruns();
         stop_audio(card, sink, monitor_peak, bs);
     }
+    midi.stop(sink);
     mouse.stop(sink);
     diag.log(sink);
     if hp {
