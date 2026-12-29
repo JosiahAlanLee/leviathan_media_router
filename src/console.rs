@@ -52,7 +52,22 @@ const COL_FG_ACCENT: u8 = 6;
 const COL_FG_OK: u8 = 7;
 const COL_FG_WARN: u8 = 8;
 const COL_FG_ERR: u8 = 9;
-const PALETTE_LEN: usize = 16;
+// Shared workstation palette. Keep the router console's original colors.
+mod graphite {
+    use super::COL_FG_PRIMARY;
+    pub const BLACK: u8 = 10;
+    pub const BASE: u8 = 11;
+    pub const SIDE: u8 = 12;
+    pub const BAR: u8 = 13;
+    pub const SELECT: u8 = 14;
+    pub const DIM: u8 = 15;
+    pub const WHITE: u8 = COL_FG_PRIMARY;
+    pub const ICE: u8 = 16;
+    pub const SAGE: u8 = 17;
+    pub const SAND: u8 = 18;
+    pub const FAINT: u8 = 19;
+}
+const PALETTE_LEN: usize = 20;
 
 /// UEFI 2.10 `EFI_INPUT_KEY` (`UefiSpec.h` §12.3).
 #[repr(C)]
@@ -300,6 +315,10 @@ impl WorkstationConsole {
                     pack_rgb(info.format, 62, 64, 66),
                     pack_rgb(info.format, 75, 99, 115),
                     pack_rgb(info.format, 181, 185, 188),
+                    pack_rgb(info.format, 172, 207, 225), // ICE
+                    pack_rgb(info.format, 171, 211, 180), // SAGE
+                    pack_rgb(info.format, 239, 205, 151), // SAND
+                    pack_rgb(info.format, 133, 140, 145), // FAINT
                 ];
                 (s, c, r, ox, oy, pal)
             }
@@ -577,7 +596,13 @@ impl WorkstationConsole {
         } else {
             let _ = write!(line, "EFI   USB    SILENT EDIT   See LEV log    {power}");
         }
-        self.put_str(24, 1, 115, line.as_str(), COL_FG_WARN, COL_BG_DARK);
+        self.fill_row_bg(24, graphite::BLACK);
+        let fg = if muted || testing || jack_open {
+            COL_FG_WARN
+        } else {
+            graphite::DIM
+        };
+        self.put_str(24, 1, 115, line.as_str(), fg, graphite::BLACK);
     }
 
     /// Reloads the right-pane directory browser from `vol` at `self.cwd`.

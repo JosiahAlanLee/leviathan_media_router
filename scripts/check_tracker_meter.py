@@ -33,11 +33,23 @@ for name in ("idle", "mix", "roll", "stop"):
         assert f.readline().split() == [b"1024", b"768"]
         assert f.readline().strip() == b"255"
         rgb = f.read()
-    def pixel(col):
-        pos = ((144 + 23 * 12 + 1) * 1024 + 48 + col * 8) * 3
+    def pixel(col, row=23):
+        pos = ((144 + row * 12 + 1) * 1024 + 48 + col * 8) * 3
         return rgb[pos:pos+3].hex()
+    # Match the shared title, order strip, charcoal workspace and slate selection.
+    assert pixel(0, 0) == "141516"
+    assert pixel(0, 1) == "2e2f30"
+    assert pixel(0, 30) == "242526"
+    assert pixel(93, 22) == "4b6373"
+    if name in ("roll", "stop"):
+        assert pixel(112, 4) == "4b6373"  # selected lane
+        assert pixel(112, 5) == "2e2f30"
+        assert any(pixel(0, row) == "efcd97" for row in range(4, 20))
+    else:
+        assert pixel(4, 3) == "4b6373"  # selected tracker header
+        assert pixel(18, 3) == "3e4042"
     for col in (5, 40):
         running = name in ("mix", "roll")
-        assert pixel(col + 2) == ("2ecc71" if running else "1b2636"), (name, col)
+        assert pixel(col + 2) == ("abd3b4" if running else "141516"), (name, col)
         assert (pixel(col + 29) == "e74c3c") == (running and stress), (name, col)
     print(name, "L/R and CLIP OK")
