@@ -30,6 +30,7 @@ pub(crate) mod fx;
 mod live;
 mod meter;
 mod project;
+pub(crate) mod visual;
 
 /// Number of pre-allocated in-place patterns in the bare-metal boot score bank.
 pub const BOOT_PATTERN_COUNT: usize = 16;
@@ -302,6 +303,15 @@ impl BareMetalDspEngine {
         out_pcm: &mut [[i16; 2]; HDA_QUANTUM_FRAMES],
         render_elapsed_us: Option<u64>,
     ) {
+        self.render_inner(remote_word, out_pcm, render_elapsed_us, None);
+    }
+    fn render_inner(
+        &mut self,
+        remote_word: Option<u8>,
+        out_pcm: &mut [[i16; 2]; HDA_QUANTUM_FRAMES],
+        render_elapsed_us: Option<u64>,
+        mut tap: Option<&mut visual::Tap>,
+    ) {
         let samples = CaptureSamples::default();
         let pattern_slice = self.patterns.as_slice();
 
@@ -361,9 +371,17 @@ impl BareMetalDspEngine {
             previous_row = cv.row;
             previous = current;
             self.live.apply(&mut cv);
-            let ((left, right), _) =
+            let ((left, right), _) = if let Some(t) = tap.as_deref_mut() {
+                let mut stems = [[0.; 2]; 8];
+                let stereo =
+                    self.rack
+                        .render_session_with_stems(&cv, &samples, &mut stems, &mut t.delays);
+                t.observe(stems, cv.beat);
+                stereo
+            } else {
                 self.rack
-                    .render_session_with_lan_word(&cv, &samples, None, &mut [], remote_word);
+                    .render_session_with_lan_word(&cv, &samples, None, &mut [], remote_word)
+            };
             let pcm = quantize_stereo_i16(left, right);
             *slot = pcm;
 
