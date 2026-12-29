@@ -11,6 +11,7 @@ mod midi;
 mod mixer;
 mod mouse;
 mod roll;
+mod shell;
 mod visuals;
 use super::graphite::{BAR, BASE, BLACK, DIM, FAINT, ICE, SAGE, SAND, SELECT, SIDE, WHITE};
 use super::*;
@@ -48,6 +49,7 @@ enum Clip {
 #[derive(Debug, Default)]
 pub struct Editor {
     automation: automation::Panel,
+    shell: shell::Shell,
     visual: visuals::View,
     history: History,
     mouse: mouse::Mouse,
@@ -137,6 +139,9 @@ impl Editor {
         self.cancel_drag();
         if key == Escape {
             d.midi_silence();
+        }
+        if self.shell_key(key, d, c) {
+            return true;
         }
         if self.visual.open {
             if key == F3 {
@@ -551,6 +556,14 @@ impl Editor {
 
     pub fn draw(&mut self, c: &mut WorkstationConsole, d: &Dsp, timing: AudioTiming) {
         c.ui_dirty = false;
+        if self.shell.dashboard() {
+            self.draw_dashboard(c, d, timing);
+        } else {
+            self.draw_content(c, d, timing);
+        }
+        self.draw_shell(c, d, timing);
+    }
+    fn draw_content(&mut self, c: &mut WorkstationConsole, d: &Dsp, timing: AudioTiming) {
         if self.visual.open {
             self.draw_visual(c, d, timing);
             return;

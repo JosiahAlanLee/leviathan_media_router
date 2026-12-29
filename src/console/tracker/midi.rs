@@ -50,7 +50,7 @@ impl Editor {
         if self.visual.open {
             self.visual.midi = (note, velocity.saturating_mul(2));
         }
-        if !self.visual.open && self.midi_step && !d.playing() {
+        if !self.shell.dashboard() && !self.visual.open && self.midi_step && !d.playing() {
             self.follow = false;
             let pos = (self.pat, self.lane, self.row);
             let cell = &mut d.patterns[self.pat].lanes[self.lane][self.row];

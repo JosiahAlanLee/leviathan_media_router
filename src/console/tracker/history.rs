@@ -348,6 +348,59 @@ mod tests {
     }
 
     #[test]
+    fn navigation_keeps_cursor_transport_and_editor_guards() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        s.editor.prepare_visuals(&s.console);
+        s.dsp.set_playing(false);
+        s.press(&[Down, Right, Char(b':'), Right, Enter]);
+        assert!(s.editor.roll.is_some());
+        s.click(15, 0);
+        s.click(32, 6);
+        assert_eq!(s.editor.pat, 1);
+        assert!(!s.dsp.playing());
+        s.press(&[F5]);
+        assert!(s.dsp.playing());
+        s.click(68, 0);
+        assert!(s.editor.shell.dashboard());
+        s.click(47, 0);
+        assert!(s.editor.desk.open);
+        s.click(53, 0);
+        assert!(s.editor.desk.rack);
+        s.click(60, 0);
+        assert!(s.editor.visual.open);
+        s.click(74, 0);
+        assert!(s.editor.shell.dashboard() && !s.editor.visual.open);
+        s.press(&[Escape]);
+        assert!(s.editor.roll.is_some() && s.dsp.playing());
+        assert_eq!((s.editor.pat, s.editor.lane, s.editor.row), (1, 1, 1));
+        s.click(91, 0);
+        assert!(!s.dsp.playing());
+        s.click(68, 0);
+        assert!(s.editor.files.open);
+        s.click(24, 0);
+        assert!(!s.editor.browsing() && s.editor.roll.is_none());
+        s.press(&[Enter]);
+        s.click(15, 0);
+        assert!(s.editor.tempo.is_some() && !s.editor.shell.dashboard());
+        s.press(&[Escape]);
+        s.click(15, 0);
+        let note = s.dsp.patterns[1].lanes[1][4];
+        s.click(34, 29);
+        assert!(s.editor.roll.is_some());
+        assert_eq!((s.editor.lane, s.editor.row), (1, 4));
+        assert_eq!(s.dsp.patterns[1].lanes[1][4], note);
+        s.click(41, 0);
+        let old = s.dsp.lane_patch(1);
+        s.click(37, 27);
+        assert_ne!(s.dsp.lane_patch(1), old);
+        s.click(47, 0);
+        assert!(s.editor.picker.is_some() && !s.editor.desk.open);
+        s.press(&[Escape]);
+        assert_eq!(s.dsp.lane_patch(1), old);
+    }
+    #[test]
     fn automation_drag_erase_and_pattern_history() {
         let mut s = Session::new();
         s.console.cols = 116;

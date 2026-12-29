@@ -18,13 +18,13 @@ pub(super) fn button(c: &WorkstationConsole) -> (usize, usize) {
 #[derive(Debug, Default)]
 pub(super) struct Files {
     pub(super) pending: Option<ConsoleKey>,
-    open: bool,
+    pub(super) open: bool,
     ram: bool,
     full: bool,
     entries: Vec<FatDirEntry>,
     place: usize,
     index: usize,
-    confirm: bool,
+    pub(super) confirm: bool,
     status: &'static str,
 }
 

@@ -153,6 +153,16 @@ Use 0–7 for lanes, arrows or Home/End to select, Page Up/Down on compact displ
 
 **Apply** groups the edits into one undo step. **Revert** (Backspace) restores the assigned sound and keeps the picker open. **Cancel** (Esc) restores it and closes the picker. Apply or revert before switching lanes or machines. Use F2 after closing the picker to save the project.
 
+**Navigation.** On grids of at least 96 columns by 25 rows, the top bar links Session, Tracker, Roll, Synth, Mixer, FX, Visuals, Files and System. Click a tab or press `:`, use Left and Right to move the highlight and Enter to switch. Esc leaves keyboard navigation. Smaller grids retain their original shortcuts. Visuals needs at least 100 columns and a local workstation display. The tracker remains the startup view.
+
+The blue tab marks the active view. The transport at the right shares playback with the editor. Files is disabled while playback or MIDI monitoring is active. Wait for silence before opening the boot volume. Apply or cancel a synth preview before switching views. Tempo, order and WAV recording keep their own controls until finished.
+
+**Session.** Click a pattern or use the arrows to select one of the 16 patterns without interrupting playback. The colored strip shows note density per step and a star indicates automation. F5 immediately loops the selection. F6 plays the song order once. Enter opens the selected pattern in Tracker. On grids with at least 38 rows, click a lane and step in the map to open Roll at that position. Esc returns to the editor.
+
+**System.** Inspect the build profile, console dimensions, USB MIDI availability, audio counters, order length, undo history and completed visual frames. This view has no hardware configuration controls.
+
+After building l14-sse2, run `bash scripts/test_navigation.sh both` to check tab selection, pattern navigation, the file guard, visual rendering and stereo playback in separate QEMU/KVM visual and audio passes.
+
 **Synth automation.** Press **8** and choose a lane at the right of the piano roll. On grids of at least 80 columns by 34 rows, the graph below the roll shares its 16 steps. Click any of the eight parameter tabs. A star marks a parameter with points. Left-click to set a point or drag to paint across steps. Right-drag to erase. **Clear** removes all points for this parameter in this pattern.
 
 Choose **Hold** for stepped changes, **Linear** for straight ramps or **Smooth** to ease into and out of each point. The last point connects back to the first. A single point sets a constant value. Empty curves use the preset. A note lock takes priority for its parameter. Values range from 0 to 100% and follow pattern rate and swing.

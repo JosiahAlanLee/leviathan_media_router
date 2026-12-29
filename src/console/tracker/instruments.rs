@@ -23,7 +23,7 @@ pub(super) struct Picker {
     lane: usize,
     choice: usize,
     original: LanePatch,
-    edited: Option<LanePatch>,
+    pub(super) edited: Option<LanePatch>,
     expanded: bool,
     pub(super) drag: Option<usize>,
 }

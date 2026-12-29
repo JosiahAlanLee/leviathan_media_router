@@ -72,6 +72,9 @@ impl Editor {
             return;
         }
         let press = prev == 0 && buttons != 0;
+        if self.shell_pointer(c, d, x, y, press, left) {
+            return;
+        }
         if self.visual.open {
             self.visual_pointer(c, d, x, y, press, buttons);
             return;
