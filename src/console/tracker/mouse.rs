@@ -75,6 +75,10 @@ impl Editor {
                     self.roll_key(Char(b'8'), d);
                     return;
                 }
+                if y == 22 && ((53..58).contains(&x) || (59..64).contains(&x)) {
+                    self.bump_gain(d, x >= 59);
+                    return;
+                }
                 if y == 22 && (17..31).contains(&x) {
                     d.set_playing(!d.score_snapshot().playing);
                     return;

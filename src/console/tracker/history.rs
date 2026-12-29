@@ -301,6 +301,28 @@ mod tests {
     }
 
     #[test]
+    fn mixer_shortcuts_share_history_disk_and_pointer() {
+        let mut s = Session::new();
+        let level = |s: &Session, l| s.dsp.lane_snapshot(l).unwrap().level_millis;
+        s.press(&[Char(b'<'), Right, Char(b'>')]);
+        assert_eq!((level(&s, 0), level(&s, 1)), (730, 700));
+        s.press(&[Char(b'a')]);
+        assert_eq!(level(&s, 1), 650);
+        s.press(&[Char(b'f'), Char(b'8')]);
+        s.click(55, 22);
+        assert_eq!(level(&s, 1), 650);
+        s.click(61, 22);
+        assert_eq!(level(&s, 1), 700);
+        s.press(&[F2]);
+        s.press(&[Char(b'<'); 30]);
+        assert_eq!(level(&s, 1), 0);
+        s.press(&[Char(b'>'); 30]);
+        assert_eq!(level(&s, 1), 1250);
+        s.press(&[F4, F4]);
+        assert_eq!(level(&s, 1), 700);
+    }
+
+    #[test]
     fn mouse_grid_selection_and_erase_are_lane_local() {
         let mut s = Session::new();
         s.press(&[F12, F12]);
