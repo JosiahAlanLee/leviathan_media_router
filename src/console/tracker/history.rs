@@ -279,6 +279,104 @@ mod tests {
         }
     }
 
+    impl Session {
+        fn point(&mut self, col: usize, row: usize, left: bool, right: bool) {
+            let (x, y) = self
+                .console
+                .pointer
+                .unwrap_or((self.console.cols * 4, self.console.rows * 6));
+            self.editor.pointer(
+                &mut self.console,
+                &mut self.dsp,
+                (col * 8 + 4) as i32 - x as i32,
+                (row * 12 + 6) as i32 - y as i32,
+                left,
+                right,
+            );
+        }
+        fn click(&mut self, col: usize, row: usize) {
+            self.point(col, row, true, false);
+            self.point(col, row, false, false);
+        }
+    }
+
+    #[test]
+    fn mouse_grid_selection_and_erase_are_lane_local() {
+        let mut s = Session::new();
+        s.press(&[F12, F12]);
+        s.console.cols = 116;
+        s.click(20, 6);
+        s.press(&[Char(b'z')]);
+        s.point(34, 7, true, false);
+        s.point(20, 6, true, false);
+        s.point(20, 6, false, false);
+        let area = s.editor.selection().unwrap();
+        assert_eq!((area.width, area.height), (2, 2));
+        s.point(20, 6, false, true);
+        s.point(20, 6, false, false);
+        assert!(s.editor.selection().is_none());
+        assert!(!s.dsp.patterns[0].lanes[1][2].active);
+        s.click(35, 22);
+        assert_eq!(s.dsp.patterns[0].lanes[1][2].midi, 60);
+        s.click(45, 22);
+        assert!(!s.dsp.patterns[0].lanes[1][2].active);
+    }
+
+    #[test]
+    fn mouse_roll_drag_commits_once_and_preserves_cell() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.press(&[F12, F12, Char(b'z'), Home, Char(b']'), Char(b'=')]);
+        let old = s.dsp.patterns[0].lanes[0][0];
+        let count = s.editor.history.counts().0;
+        s.click(5, 22);
+        s.point(8, 13, true, false);
+        s.point(14, 11, true, false);
+        s.point(20, 8, true, false);
+        assert_eq!(s.dsp.patterns[0].lanes[0][0], old);
+        s.point(20, 8, false, false);
+        let mut moved = old;
+        moved.midi = 65;
+        assert_eq!(s.dsp.patterns[0].lanes[0][2], moved);
+        assert!(!s.dsp.patterns[0].lanes[0][0].active);
+        assert_eq!(s.editor.history.counts().0, count + 1);
+        s.press(&[Char(b'8'), UNDO]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][0], old);
+        assert!(!s.dsp.patterns[0].lanes[0][2].active);
+        s.press(&[REDO]);
+        assert_eq!(s.dsp.patterns[0].lanes[0][2], moved);
+    }
+
+    #[test]
+    fn mouse_roll_rejects_collisions_outside_drops_and_modal_edits() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.press(&[F12, F12, Char(b'8')]);
+        s.click(104, 5);
+        assert_eq!(s.editor.lane, 1);
+        s.click(8, 13);
+        s.click(14, 10);
+        let before = s.dsp.patterns[0].lanes[1];
+        let count = s.editor.history.counts();
+        s.point(8, 13, true, false);
+        s.point(14, 11, false, false);
+        s.point(8, 13, true, false);
+        s.point(8, 21, false, false);
+        s.point(8, 12, false, true);
+        s.point(8, 12, false, false);
+        s.point(8, 13, true, false);
+        s.press(&[Enter]);
+        s.point(26, 10, false, false);
+        s.click(20, 10);
+        s.press(&[Escape]);
+        assert_eq!(s.editor.history.counts(), count);
+        assert_eq!(s.dsp.patterns[0].lanes[1], before);
+        s.click(20, 22);
+        assert!(s.dsp.playing());
+        s.click(20, 22);
+        assert!(!s.dsp.playing());
+    }
+
     #[test]
     fn piano_roll_shares_history_and_preserves_note_data() {
         let mut s = Session::new();

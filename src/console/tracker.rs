@@ -2,6 +2,7 @@
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
 mod block;
 mod history;
+mod mouse;
 mod roll;
 use super::*;
 use crate::dsp_engine::{BareMetalDspEngine as Dsp, BOOT_PATTERN_COUNT};
@@ -38,6 +39,7 @@ enum Clip {
 #[derive(Debug, Default)]
 pub struct Editor {
     history: History,
+    mouse: mouse::Mouse,
     rec: crate::recorder::Recorder,
     open: bool,
     follow: bool,
@@ -57,6 +59,10 @@ pub struct Editor {
     tempo: Option<StackStr<6>>,
     confirm: Option<ConsoleKey>,
     msg: &'static str,
+}
+
+fn grid_width(cols: usize) -> usize {
+    (cols.saturating_sub(4) / 8).clamp(7, 14)
 }
 
 impl Editor {
@@ -101,6 +107,7 @@ impl Editor {
         vol: &mut dyn FatVolume,
         c: &mut WorkstationConsole,
     ) -> bool {
+        self.cancel_drag();
         if self.rec.active() {
             if key == Escape {
                 self.rec = Default::default();
@@ -428,12 +435,7 @@ impl Editor {
         }
 
         if matches!(key, F4 | F10 | Char(b'a' | b'f')) {
-            let note = d.patterns[self.pat].lanes[self.lane][self.row];
-            if let Some(roll) = &mut self.roll {
-                if note.active {
-                    roll.focus(note.midi);
-                }
-            }
+            self.focus_roll(d);
         }
         if let Some(value) = previous {
             self.remember(d, (p, l, r), value);
@@ -607,7 +609,7 @@ impl Editor {
                 (s.playing && s.active_pattern == self.pat).then_some(play),
             );
         } else {
-            let width = ((c.cols.saturating_sub(4)) / 8).clamp(7, 14);
+            let width = grid_width(c.cols);
             for lane in 0..8 {
                 let st = d.lane_snapshot(lane).unwrap();
                 let col = 4 + lane * width;
@@ -730,6 +732,39 @@ impl Editor {
                 self.msg
             }
         );
+        if self.order.is_none() && self.tempo.is_none() && !self.rec.active() {
+            for (col, width, name) in [
+                (
+                    1,
+                    14,
+                    if self.roll.is_some() {
+                        "  TRACKER"
+                    } else {
+                        "  PIANO ROLL"
+                    },
+                ),
+                (17, 14, if s.playing { "  PAUSE" } else { "  PLAY" }),
+                (33, 8, "  UNDO"),
+                (43, 8, "  REDO"),
+            ] {
+                c.put_span_bg(22, col, width, COL_BG_SELECT);
+                c.put_str(22, col, width, name, main, COL_BG_SELECT);
+            }
+            if c.pointer.is_some() {
+                text!(
+                    22,
+                    53,
+                    grey,
+                    dark,
+                    "{}",
+                    if self.roll.is_some() {
+                        "Click write   Drag move   Right erase"
+                    } else {
+                        "Click select   Drag block   Right erase"
+                    }
+                );
+            }
+        }
         text!(
             23,
             1,

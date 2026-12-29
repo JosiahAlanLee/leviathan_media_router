@@ -53,10 +53,12 @@ if data.count(marker) != 1:
 Path('modified.efi').write_bytes(data.replace(marker, b'USB TRACKER READX'))
 PY
 modes=(signed unsigned modified)
-if [[ "$profile" == workstation-release ]]; then modes+=(roll blocks unsupported cutout nocodec stall); fi
+if [[ "$profile" == workstation-release ]]; then modes+=(mouse roll blocks unsupported cutout nocodec stall); fi
 for mode in "${modes[@]}"; do
     controller=intel-hda
     if [[ $mode == unsupported ]]; then controller=ich9-intel-hda; fi
+    pointer=()
+    if [[ $mode == mouse ]]; then pointer=(-device usb-mouse,bus=xhci.0); fi
     codec=(-device hda-output,audiodev=hda0)
     if [[ $mode == nocodec ]]; then codec=(); fi
     cp ../signed.img "$mode.img"
@@ -79,7 +81,50 @@ for mode in "${modes[@]}"; do
       fi
       echo "screendump $mode.ppm"
       sleep .5
-      if [[ $mode == roll ]]; then
+      if [[ $mode == mouse ]]; then
+          # Relative USB reports, one logical pixel per OVMF mouse count.
+          echo "info mice"; sleep .3
+          mouse_id=$(sed -n 's/.*Mouse #\([0-9]*\): QEMU HID Mouse.*/\1/p' "$mode.monitor" | head -1)
+          test -n "$mouse_id"
+          echo "mouse_set $mouse_id"
+          echo "info mice"
+          for key in f12 f12; do echo "sendkey $key"; sleep .3; done
+          for i in {1..6}; do echo "mouse_move -100 -100"; sleep .12; done
+          mx=0; my=0
+          move_to() {
+              local dx dy
+              while (( mx != $1 || my != $2 )); do
+                  dx=$(($1-mx)); dy=$(($2-my))
+                  dx=$((dx>100 ? 100 : dx< -100 ? -100 : dx))
+                  dy=$((dy>100 ? 100 : dy< -100 ? -100 : dy))
+                  echo "mouse_move $dx $dy"
+                  mx=$((mx+dx)); my=$((my+dy))
+                  sleep .14
+              done
+          }
+          button() { echo "mouse_button $1"; sleep .23; }
+          click() { move_to "$1" "$2"; button "${3:-1}"; button 0; }
+          click 172 78
+          for key in z up bracket_right equal; do echo "sendkey $key"; sleep .24; done
+          button 1; move_to 284 90; button 0
+          echo "screendump grid-drag.ppm"
+          for key in f9 right right down down f10 esc; do echo "sendkey $key"; sleep .24; done
+          click 172 78
+          click 64 270
+          move_to 168 162; button 1; move_to 264 102; button 0
+          click 360 138
+          click 360 138 2
+          click 288 270
+          echo "sendkey f2"; sleep .6
+          click 376 270
+          click 176 270
+          move_to 272 100
+          sleep 1
+          echo "screendump mouse-roll.ppm"
+          click 176 270
+          sleep 1
+          for key in f2 f3 f10; do echo "sendkey $key"; sleep .6; done
+      elif [[ $mode == roll ]]; then
           # Start in the grid, overwrite the locked note in the roll, then undo in the grid.
           for key in f12 f12 z home tab minus minus minus bracket_right equal 8 up up 4 8 a f2; do
               echo "sendkey $key"; sleep .35
@@ -150,10 +195,10 @@ for mode in "${modes[@]}"; do
       -drive "if=pflash,format=raw,file=$mode.fd" \
       -device qemu-xhci,id=xhci -drive "file=$mode.img,format=raw,if=none,id=stick" \
       -device usb-storage,bus=xhci.0,drive=stick,bootindex=1 -device bochs-display,romfile= \
-      -device usb-kbd,bus=xhci.0 -audiodev none,id=hda0 -device "$controller" \
+      -device usb-kbd,bus=xhci.0 "${pointer[@]}" -audiodev none,id=hda0 -device "$controller" \
       "${codec[@]}" > "$mode.monitor"
     mdir -i "$disk" ::/ > "$mode.dir"
-    if [[ $mode == signed || $mode == roll || $mode == blocks || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
+    if [[ $mode == signed || $mode == mouse || $mode == roll || $mode == blocks || $mode == cutout || $mode == nocodec || $mode == stall ]]; then
         mtype -i "$disk" ::/LEV0001.TXT > "$mode.log"
         grep 'HDA owned BAR0 verified' "$mode.log"
         grep 'HDA teardown idle=true master_off=true flushed=true released=true restored=true closed=true' "$mode.log"
@@ -169,6 +214,38 @@ for mode in "${modes[@]}"; do
             echo "Unexpected hardware access" >&2
             exit 1
         fi
+    elif [[ $mode == mouse ]]; then
+        grep -aE '^\* Mouse #[0-9]+: QEMU HID Mouse' mouse.monitor
+        if grep -q 'USB boot mouse active' mouse.log; then
+            grep 'USB mouse released=true' mouse.log
+        fi
+        grep -E 'music_blocks=[1-9]' mouse.log
+        for slot in A B; do
+            mcopy -i "$disk" "::/SCORE$slot.LVT" "mouse$slot.lvt"
+        done
+        python3 - <<'PY'
+from pathlib import Path
+import zlib
+
+for seq, slot in enumerate("AB", 1):
+    data = Path(f"mouse{slot}.lvt").read_bytes()
+    if (data[:4] != b"LVT1" or int.from_bytes(data[4:8],"little") != seq
+            or zlib.crc32(data[:-4]) != int.from_bytes(data[-4:],"little")):
+        raise SystemExit("Invalid mouse test score")
+    start = 13 + data[12] + 8*41 + 4
+    active = {}
+    for row in range(16):
+        for lane in range(8):
+            i = start + row*106 + lane*13
+            if data[i] & 128:
+                active[lane,row] = (data[i] & 127, data[i+4])
+    expected = {(3,4):(60,2), (1,4):(65,2)}
+    if slot == "A":
+        expected[1,6] = (62,0)
+    if active != expected:
+        raise SystemExit(f"Mouse edits in {slot}: {active}, expected {expected}")
+print("Verified USB mouse grid selection, block copy, roll drag, note placement and erase")
+PY
     elif [[ $mode == roll ]]; then
         for slot in A B; do
             mcopy -i "$disk" "::/SCORE$slot.LVT" "roll$slot.lvt"

@@ -5,7 +5,7 @@ use super::*;
 #[derive(Debug)]
 pub(super) struct Roll {
     pub(super) pitch: u8,
-    low: u8,
+    pub(super) low: u8,
 }
 
 impl Roll {
@@ -24,7 +24,20 @@ impl Roll {
     }
 }
 
+pub(super) fn width(cols: usize) -> usize {
+    (cols.saturating_sub(6) / 16).clamp(2, 6)
+}
+
 impl Editor {
+    pub(super) fn focus_roll(&mut self, d: &Dsp) {
+        let note = d.patterns[self.pat].lanes[self.lane][self.row];
+        if let Some(roll) = &mut self.roll {
+            if note.active {
+                roll.focus(note.midi);
+            }
+        }
+    }
+
     pub(super) fn roll_key(&mut self, key: ConsoleKey, d: &mut Dsp) -> bool {
         let (p, l, r) = (self.pat, self.lane, self.row);
         let lanes = &d.patterns[p].lanes;
@@ -122,7 +135,7 @@ impl Roll {
         playing: Option<usize>,
     ) {
         let lanes = &d.patterns[ed.pat].lanes;
-        let width = (c.cols.saturating_sub(6) / 16).clamp(2, 6);
+        let width = width(c.cols);
         let mut label = StackStr::<32>::new();
         let dark = COL_BG_DARK;
         let gold = COL_FG_WARN;

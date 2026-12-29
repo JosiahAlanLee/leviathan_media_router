@@ -409,6 +409,7 @@ pub(super) unsafe fn run(
                 .any(|e| e.name().eq_ignore_ascii_case("SILENT.TXT"))
         })
         .unwrap_or(true);
+    let mut mouse = unsafe { pointer::Mouse::new(bs, image, sink) };
     let mut hda = if skip {
         sink.log(format_args!("Skipping audio probe"));
         None
@@ -417,6 +418,7 @@ pub(super) unsafe fn run(
     };
     let mut dsp = BareMetalDspEngine::new_boot_demo();
     let mut tracker = Editor::default();
+
     let mut console = WorkstationConsole::new(Some(fb));
     #[cfg(not(feature = "workstation-release"))]
     let mut router = DualFabricRouter::new(RouterConfig {
@@ -622,7 +624,20 @@ pub(super) unsafe fn run(
             off = false;
             tracker.power_prompt(&mut console, false);
         }
+        let pointer_event = mouse.poll(now, &mut tracker);
+        if let Some((dx, dy, left, right)) = pointer_event {
+            #[cfg(not(feature = "workstation-release"))]
+            let waking = console.key_activity(&mut router, now);
+            #[cfg(feature = "workstation-release")]
+            let waking = false;
+            if !off && !waking && check_start.is_none() {
+                tracker.pointer(&mut console, &mut dsp, dx, dy, left, right);
+            } else {
+                tracker.suppress_pointer(left, right);
+            }
+        }
         if let Some(key) = unsafe { poll_con_in_key(input) } {
+            tracker.cancel_drag();
             #[cfg(feature = "workstation-release")]
             {
                 if off {
@@ -835,6 +850,7 @@ pub(super) unsafe fn run(
                     jack_open,
                 );
             } else {
+                console.hide_pointer();
                 #[cfg(not(feature = "workstation-release"))]
                 console.refresh_shadow_grid(&router, &dsp, 0, word, timing, stats, now);
             }
@@ -857,6 +873,7 @@ pub(super) unsafe fn run(
         saved_xruns = card.xruns();
         stop_audio(card, sink, monitor_peak, bs);
     }
+    mouse.stop(sink);
     diag.log(sink);
     if hp {
         sink.log(format_args!(

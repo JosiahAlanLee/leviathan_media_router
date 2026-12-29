@@ -30,6 +30,18 @@ pub(super) struct Block {
 }
 
 impl Block {
+    pub(super) fn lane_range(p: &Pattern, lane: usize, from: usize, to: usize) -> Self {
+        Self::capture(
+            p,
+            Rect {
+                lane,
+                row: from.min(to),
+                width: 1,
+                height: from.abs_diff(to) + 1,
+            },
+        )
+    }
+
     fn capture(p: &Pattern, area: Rect) -> Self {
         let mut notes = Vec::with_capacity(area.width * area.height);
         notes.extend(area.cells().map(|(l, r)| p.lanes[l][r]));
