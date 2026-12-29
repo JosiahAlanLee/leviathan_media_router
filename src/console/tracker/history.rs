@@ -2,6 +2,7 @@
 //! Reversible tracker edits. Captures only fields the editor changes, never
 //! synthesized audio, transport state, disk contents or recorder buffers.
 use super::*;
+use crate::dsp_engine::automation::{Bank, Curve};
 use alloc::collections::VecDeque;
 use core::mem::swap;
 
@@ -12,6 +13,7 @@ const PATTERN_LIMIT: usize = 32;
 
 #[derive(Debug)]
 pub(super) struct PatternData {
+    pub(super) curves: Bank,
     notes: Vec<NoteCell>,
     automation: Vec<AutomationRow>,
     rate: PlaybackRate,
@@ -19,12 +21,19 @@ pub(super) struct PatternData {
 }
 
 impl PatternData {
+    pub(super) fn capture_full(d: &Dsp, p: usize) -> Self {
+        Self {
+            curves: d.curves[p].clone(),
+            ..Self::capture(&d.patterns[p])
+        }
+    }
     pub(super) fn capture(p: &leviathan_core::Pattern) -> Self {
         let mut notes = Vec::with_capacity(p.lanes.len() * 16);
         for lane in &p.lanes {
             notes.extend_from_slice(&lane[..16]);
         }
         Self {
+            curves: Default::default(),
             notes,
             automation: p.automation[..16].to_vec(),
             rate: p.rate,
@@ -63,6 +72,7 @@ impl PatternData {
 
 #[derive(Debug)]
 pub(super) enum Value {
+    Curve(usize, Curve),
     Note(NoteCell),
     Block(block::Block),
     Timing(PlaybackRate, f32),
@@ -95,6 +105,7 @@ impl Value {
         let pat = &d.patterns[p];
         match self {
             Self::Block(b) => b.changed(pat),
+            Self::Curve(k, v) => *v != d.curves[p].get(l, *k),
             Self::Note(n) => *n != pat.lanes[l][r],
             Self::Timing(rate, swing) => *rate != pat.rate || *swing != pat.swing,
             Self::Patch(patch) => *patch != d.lane_patch(l),
@@ -109,7 +120,10 @@ impl Value {
                     || data
                         .iter()
                         .zip(&d.patterns[*first..])
-                        .any(|(old, pat)| !old.matches(pat))
+                        .enumerate()
+                        .any(|(i, (old, pat))| {
+                            old.curves != d.curves[*first + i] || !old.matches(pat)
+                        })
             }
         }
     }
@@ -122,6 +136,11 @@ impl Value {
         }
         match self {
             Self::Block(b) => b.exchange(&mut d.patterns[p]),
+            Self::Curve(k, v) => {
+                let old = d.curves[p].get(l, *k);
+                d.curves[p].set(l, *k, *v);
+                *v = old;
+            }
             Self::Note(n) => swap(n, &mut d.patterns[p].lanes[l][r]),
             Self::Timing(rate, swing) => {
                 swap(rate, &mut d.patterns[p].rate);
@@ -165,6 +184,7 @@ impl Value {
                     exchange_order(d, saved);
                 }
                 for (i, old) in data.iter_mut().enumerate() {
+                    swap(&mut old.curves, &mut d.curves[*first + i]);
                     old.exchange(&mut d.patterns[*first + i]);
                     d.player.invalidate_pattern_timing(*first + i);
                 }
@@ -209,7 +229,7 @@ impl Editor {
                 let range = if all { 0..BOOT_PATTERN_COUNT } else { p..p + 1 };
                 Value::Patterns {
                     first: range.start,
-                    data: d.patterns[range].iter().map(PatternData::capture).collect(),
+                    data: range.map(|i| PatternData::capture_full(d, i)).collect(),
                     order: all.then(|| d.order().to_vec()),
                 }
             }
@@ -259,6 +279,9 @@ impl Editor {
             return;
         };
         edit.value.exchange(d, edit.before);
+        if let Value::Curve(k, _) = &edit.value {
+            self.param = *k;
+        }
         h.position = index + usize::from(redo);
         (self.pat, self.lane, self.row) = if redo { edit.after } else { edit.before };
         self.msg = if redo { "Redone" } else { "Undone" };
@@ -324,6 +347,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn automation_drag_erase_and_pattern_history() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        s.press(&[Char(b'8')]);
+        for k in 0..8 {
+            s.click(14 * k + 2, 26);
+            s.point(6, 36, true, false);
+            s.point(96, 28, true, false);
+            s.point(96, 28, false, false);
+            let c = s.dsp.curves[0].get(0, k);
+            assert!(c.points.windows(2).all(|w| w[0] < w[1]));
+            s.press(&[UNDO]);
+            assert_eq!(s.dsp.curves[0].get(0, k), Curve::default());
+            s.press(&[REDO]);
+            s.point(30, 32, false, true);
+            s.point(30, 32, false, false);
+            assert_eq!(s.dsp.curves[0].get(0, k).points[4], 255);
+            s.press(&[UNDO]);
+            assert_eq!(s.dsp.curves[0].get(0, k), c);
+        }
+        s.press(&[Char(b'8'), F9, PageDown, F10]);
+        assert_eq!(s.dsp.curves[0], s.dsp.curves[1]);
+        s.press(&[UNDO]);
+        assert!(!s.dsp.curves[1].active());
+    }
     #[test]
     fn mixer_gestures_are_lane_local_and_undoable() {
         let mut s = Session::new();

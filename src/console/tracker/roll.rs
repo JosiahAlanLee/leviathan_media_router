@@ -119,6 +119,12 @@ const AIM: u8 = 0x8b;
 pub(crate) fn glyph(ch: u8) -> [u8; 8] {
     match ch {
         0x81..=0x88 => [0xff << (8 - (ch - BAR)); 8],
+        0x90..=0x97 => {
+            let mut bits = [0; 8];
+            bits[(ch - 0x90) as usize] = 255;
+            bits[((ch - 0x90) as usize + 1).min(7)] = 255;
+            bits
+        }
         RULE => [0x80; 8],
         GHOST => [0, 0, 0, 255, 255, 0, 0, 0],
         AIM => [255, 0, 0, 0, 0, 0, 0, 255],
