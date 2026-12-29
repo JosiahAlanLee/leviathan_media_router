@@ -30,6 +30,9 @@ impl Editor {
 
     pub fn cancel_drag(&mut self) {
         self.mouse.drag = None;
+        if let Some(p) = &mut self.picker {
+            p.drag = None;
+        }
     }
 
     /// Relative motion and current button levels from a successful firmware poll.
@@ -62,9 +65,7 @@ impl Editor {
         }
         let press = prev == 0 && buttons != 0;
         if self.picker.is_some() {
-            if press && left {
-                self.instrument_click(c, d, x, y);
-            }
+            self.instrument_pointer(c, d, press, left, x, y);
             return;
         }
         if self.browsing() {

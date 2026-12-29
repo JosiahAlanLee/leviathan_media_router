@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! A pending instrument choice never changes a voice until Apply.
+//! Selection is silent. Parameter changes preview until Apply or Cancel.
+mod controls;
 use super::*;
+use controls::Panel;
 use leviathan_dsp::{LanePatch, MachineKind, MACHINE_COUNT};
 
 const LEFT: usize = 16;
@@ -20,6 +22,10 @@ pub(super) fn button(c: &WorkstationConsole) -> (usize, usize) {
 pub(super) struct Picker {
     lane: usize,
     choice: usize,
+    original: LanePatch,
+    edited: Option<LanePatch>,
+    expanded: bool,
+    pub(super) drag: Option<usize>,
 }
 
 struct Layout {
@@ -34,6 +40,10 @@ impl Picker {
         Self {
             lane,
             choice: d.lane_patch(lane).machine as usize,
+            original: d.lane_patch(lane),
+            edited: None,
+            expanded: false,
+            drag: None,
         }
     }
 
@@ -60,7 +70,13 @@ impl Picker {
         if y == 0 && right <= 7 {
             return Some(Escape);
         }
+        if y == 2 && right <= 14 && Panel::compact(c) {
+            return Some(Tab);
+        }
         if y + 4 == c.rows {
+            if self.edited.is_some() && (1..=12).contains(&x) {
+                return Some(Backspace);
+            }
             return match x {
                 1..=8 => Some(PageUp),
                 10..=17 => Some(PageDown),
@@ -69,11 +85,14 @@ impl Picker {
                 _ => None,
             };
         }
+        if self.edited.is_some() {
+            return None;
+        }
         let l = self.layout(c);
         if x < LEFT && (FIRST..FIRST + 8).contains(&y) {
             return Some(Char(b'0' + (y - FIRST) as u8));
         }
-        if x >= LEFT && (FIRST..FIRST + l.rows).contains(&y) {
+        if !self.expanded && x >= LEFT && (FIRST..FIRST + l.rows).contains(&y) {
             let offset = (x - LEFT) / l.width * l.rows + y - FIRST;
             if offset < l.size && l.start + offset < MACHINE_COUNT {
                 self.choice = l.start + offset;
@@ -92,7 +111,7 @@ impl Picker {
             return;
         }
         let l = self.layout(c);
-        let active = d.lane_patch(self.lane);
+        let active = self.original;
         let chosen = &MACHINE_SPECS[self.choice];
         let same = active.machine == chosen.kind;
         let mut line = StackStr::<128>::new();
@@ -120,8 +139,33 @@ impl Picker {
             self.lane,
             MACHINE_SPECS[active.machine as usize].name
         );
-        if w >= 80 {
+        if Panel::compact(c) {
+            c.put_str(
+                2,
+                w - 14,
+                14,
+                if self.expanded {
+                    "   Machines   "
+                } else {
+                    "   Controls   "
+                },
+                WHITE,
+                SELECT,
+            );
+        } else {
             c.put_str(2, w - 26, 26, "Applies to all patterns", DIM, SIDE);
+            c.put_str(
+                2,
+                w - 40,
+                10,
+                if d.playing() {
+                    "  PLAYING "
+                } else {
+                    "  STOPPED "
+                },
+                if d.playing() { BLACK } else { DIM },
+                if d.playing() { SAGE } else { BASE },
+            );
         }
         c.fill_row_bg(4, BAR);
         c.put_str(4, 2, 12, "LANES", WHITE, BAR);
@@ -129,7 +173,12 @@ impl Picker {
             c.put_span_bg(y, 0, LEFT, SIDE);
         }
         for lane in 0..8 {
-            let spec = &MACHINE_SPECS[d.lane_patch(lane).machine as usize];
+            let machine = if lane == self.lane {
+                active.machine
+            } else {
+                d.lane_patch(lane).machine
+            };
+            let spec = &MACHINE_SPECS[machine as usize];
             let bg = if lane == self.lane { SELECT } else { SIDE };
             c.put_span_bg(FIRST + lane, 0, LEFT, bg);
             label!(
@@ -143,75 +192,70 @@ impl Picker {
                 spec.badge
             );
         }
-        for col in 0..l.size / l.rows {
-            let x = LEFT + col * l.width;
-            c.put_str(4, x + 2, l.width - 2, "ID    MACHINE", DIM, BAR);
-            for row in 0..l.rows {
-                let i = l.start + col * l.rows + row;
-                let Some(spec) = MACHINE_SPECS.get(i) else {
-                    break;
-                };
-                let bg = if i == self.choice {
-                    SELECT
-                } else if row % 2 == 0 {
-                    BASE
-                } else {
-                    SIDE
-                };
-                let current = spec.kind == active.machine;
-                c.put_span_bg(FIRST + row, x, l.width - 1, bg);
-                label!(
-                    FIRST + row,
-                    x + 1,
-                    l.width - 2,
-                    if current && i != self.choice {
-                        SAGE
+        if !self.expanded {
+            for col in 0..l.size / l.rows {
+                let x = LEFT + col * l.width;
+                c.put_str(4, x + 2, l.width - 2, "ID    MACHINE", DIM, BAR);
+                for row in 0..l.rows {
+                    let i = l.start + col * l.rows + row;
+                    let Some(spec) = MACHINE_SPECS.get(i) else {
+                        break;
+                    };
+                    let bg = if i == self.choice {
+                        SELECT
+                    } else if row % 2 == 0 {
+                        BASE
                     } else {
-                        WHITE
-                    },
-                    bg,
-                    "{}{:02}   {}",
-                    if current { "*" } else { " " },
-                    i,
-                    spec.name
-                );
+                        SIDE
+                    };
+                    let current = spec.kind == active.machine;
+                    c.put_span_bg(FIRST + row, x, l.width - 1, bg);
+                    label!(
+                        FIRST + row,
+                        x + 1,
+                        l.width - 2,
+                        if current && i != self.choice {
+                            SAGE
+                        } else {
+                            WHITE
+                        },
+                        bg,
+                        "{}{:02}   {}",
+                        if current { "*" } else { " " },
+                        i,
+                        spec.name
+                    );
+                }
             }
         }
-        let detail = FIRST + l.rows + 1;
-        if detail + 5 < h - 5 {
-            let patch = if same {
-                active
-            } else {
-                LanePatch::for_machine_with_calibration(chosen.kind)
-            };
+        if let Some(panel) = Panel::new(c, self.expanded) {
+            let detail = panel.top;
             c.put_span_bg(detail, LEFT, w - LEFT, BAR);
             label!(
                 detail,
-                LEFT + 2,
-                w - LEFT - 2,
+                LEFT + 1,
+                w - LEFT - 1,
                 WHITE,
                 BAR,
                 "{}   /   {}",
                 chosen.name,
-                if same {
+                if self.edited.is_some() {
+                    "Preview"
+                } else if same {
                     "Current patch"
                 } else {
                     "Factory settings"
                 }
             );
-            let span = (w - LEFT) / 4;
-            for (i, param) in chosen.params.iter().enumerate() {
-                let x = LEFT + 2 + (i % 4) * span;
-                let y = detail + 1 + i / 4 * 2;
-                c.put_str(y, x, span - 2, param.name, DIM, BASE);
-                label!(
-                    y + 1,
-                    x,
-                    span - 2,
-                    ICE,
+            panel.draw(c, self);
+            if !self.expanded {
+                c.put_str(
+                    detail + 7,
+                    LEFT + 1,
+                    w - LEFT - 1,
+                    "Drag to set    - / +  1%    Right-click reset    Space play / pause",
+                    DIM,
                     BASE,
-                    "{:3}%",
-                    (patch.params[i] * 100. + 0.5) as usize
                 );
             }
         }
@@ -228,7 +272,9 @@ impl Picker {
             l.start / l.size + 1,
             MACHINE_COUNT.div_ceil(l.size)
         );
-        if l.size < MACHINE_COUNT {
+        if self.edited.is_some() {
+            c.put_str(h - 4, 1, 12, "   Revert   ", WHITE, BAR);
+        } else if !self.expanded && l.size < MACHINE_COUNT {
             c.put_str(h - 4, 1, 8, " < Prev ", WHITE, BAR);
             c.put_str(h - 4, 10, 8, " Next > ", WHITE, BAR);
         }
@@ -237,7 +283,7 @@ impl Picker {
             h - 4,
             w - 14,
             14,
-            if same {
+            if same && self.edited.is_none() {
                 "     Done     "
             } else {
                 "    Apply     "
@@ -257,7 +303,13 @@ impl Picker {
             h - 2,
             1,
             w - 1,
-            warning.unwrap_or("All patterns share this lane. Notes and locks stay."),
+            warning.unwrap_or(if self.edited.is_some() {
+                "Apply or revert edits before changing lane or machine."
+            } else if self.expanded {
+                "Drag to set    - / +  1%    Right-click reset"
+            } else {
+                "All patterns share this lane. Notes and locks stay."
+            }),
             if warning.is_some() { SAND } else { DIM },
             BASE,
         );
@@ -273,15 +325,23 @@ impl Editor {
         self.picker = Some(Picker::new(d, lane));
         c.ui_dirty = true;
     }
-    pub(super) fn instrument_click(
+    pub(super) fn instrument_pointer(
         &mut self,
         c: &mut WorkstationConsole,
         d: &mut Dsp,
+        press: bool,
+        left: bool,
         x: usize,
         y: usize,
     ) {
         c.ui_dirty = true;
-        if let Some(key) = self.picker.as_mut().and_then(|p| p.click(c, x, y)) {
+        let Some(p) = self.picker.as_mut() else {
+            return;
+        };
+        if p.adjust(c, d, press, left, x, y) || !press || !left {
+            return;
+        }
+        if let Some(key) = p.click(c, x, y) {
             self.instrument_key(c, d, key);
         }
     }
@@ -297,7 +357,14 @@ impl Editor {
         c.ui_dirty = true;
         let l = p.layout(c);
         match key {
-            Escape | F3 | Char(b'?') => return,
+            Escape | F3 | Char(b'?') => {
+                p.revert(d);
+                return;
+            }
+            Backspace => p.revert(d),
+            Tab if Panel::compact(c) => p.expanded = !p.expanded,
+            _ if p.edited.is_some() && !matches!(key, Enter | Char(b' ')) => {}
+            _ if p.expanded && !matches!(key, Enter | Char(b' ' | b'0'..=b'7')) => {}
             Char(n @ b'0'..=b'7') => p = Picker::new(d, (n - b'0') as usize),
             Up => p.choice = p.choice.saturating_sub(1),
             Down => p.choice = (p.choice + 1).min(LAST),
@@ -309,15 +376,15 @@ impl Editor {
             PageDown if l.start + l.size < MACHINE_COUNT => p.choice = l.start + l.size,
             Char(b' ') => d.set_playing(!d.playing()),
             Enter => {
-                let old = d.lane_patch(p.lane);
-                let kind = MACHINE_SPECS[p.choice].kind;
+                let old = p.original;
+                let patch = p.patch();
                 self.follow = false;
                 self.anchor = None;
                 self.lane = p.lane;
-                if old.machine != kind {
-                    d.replace_lane_patch(p.lane, LanePatch::for_machine_with_calibration(kind));
+                if old != patch {
+                    d.replace_lane_patch(p.lane, patch);
                     self.remember(d, (self.pat, p.lane, self.row), Value::Patch(old));
-                    self.msg = "Instrument assigned across all patterns. A to undo.";
+                    self.msg = "Patch applied across all patterns. A to undo.";
                 }
                 self.focus_roll(d);
                 return;

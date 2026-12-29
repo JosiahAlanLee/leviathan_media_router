@@ -311,6 +311,87 @@ mod tests {
     }
 
     #[test]
+    fn sliders_capture_drag_and_commit_one_exact_patch() {
+        let mut s = Session::new();
+        s.console.cols = 116;
+        s.console.rows = 40;
+        let mut old = s.dsp.lane_patch(0);
+        old.params[2] = 0.123456;
+        s.dsp.replace_lane_patch(0, old);
+        let pattern = PatternData::capture(&s.dsp.patterns[0]);
+        s.click(5, 3);
+        s.point(19, 27, true, false);
+        assert_eq!(s.dsp.lane_patch(0).params[0], 0.);
+        s.point(101, 30, true, false);
+        s.point(101, 30, false, false);
+        assert_eq!(s.dsp.lane_patch(0).params[0], 1.);
+        assert_eq!(s.dsp.lane_patch(0).params[7], old.params[7]);
+        s.click(42, 27);
+        let edited = s.dsp.lane_patch(0);
+        assert_eq!(edited.params[1], 0.34);
+        assert_eq!(edited.params[2], old.params[2]);
+        s.press(&[Down, Char(b'6')]);
+        s.click(108, 36);
+        assert_eq!(s.editor.history.counts(), (1, 0));
+        assert_eq!(s.dsp.lane_patch(0), edited);
+        s.press(&[UNDO]);
+        assert_eq!(s.dsp.lane_patch(0), old);
+        s.press(&[REDO]);
+        assert_eq!(s.dsp.lane_patch(0), edited);
+        assert!(pattern.matches(&s.dsp.patterns[0]));
+    }
+
+    #[test]
+    fn compact_preview_reset_revert_and_cancel() {
+        let mut s = Session::new();
+        s.console.cols = 64;
+        s.console.rows = 22;
+        let old = s.dsp.lane_patch(0);
+        s.press(&[Char(b'?'), End]);
+        s.click(60, 2);
+        s.editor
+            .draw(&mut s.console, &s.dsp, AudioTiming::default());
+        s.click(60, 12);
+        assert_eq!(s.dsp.lane_patch(0).params[7], 1.);
+        s.point(60, 12, false, true);
+        s.point(60, 12, false, false);
+        assert_eq!(
+            s.dsp.lane_patch(0),
+            leviathan_dsp::LanePatch::for_machine_with_calibration(MACHINE_SPECS[37].kind)
+        );
+        s.click(6, 18);
+        assert_eq!(s.dsp.lane_patch(0), old);
+        s.click(19, 6);
+        s.press(&[Escape]);
+        assert_eq!(s.dsp.lane_patch(0), old);
+        assert_eq!(s.editor.history.counts(), (0, 0));
+    }
+
+    #[test]
+    fn live_control_changes_pcm_before_apply() {
+        let mut s = Session::new();
+        let mut reference = Session::new();
+        s.dsp.set_playing(false);
+        reference.dsp.set_playing(false);
+        s.console.cols = 116;
+        s.console.rows = 40;
+        let old = s.dsp.lane_patch(0);
+        s.press(&[Char(b'?'), Char(b' ')]);
+        reference.dsp.set_playing(true);
+        s.click(62, 27);
+        let mut a = [[0; 2]; crate::hda::HDA_QUANTUM_FRAMES];
+        let mut b = a;
+        for _ in 0..8 {
+            s.dsp.render_quantum(None, &mut a, None);
+            reference.dsp.render_quantum(None, &mut b, None);
+        }
+        assert_ne!(a, b);
+        s.press(&[Escape]);
+        assert_eq!(s.dsp.lane_patch(0), old);
+        assert!(s.dsp.playing());
+    }
+
+    #[test]
     fn instrument_catalog_mouse_round_trip() {
         use leviathan_dsp::LanePatch;
         let mut s = Session::new();
