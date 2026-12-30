@@ -34,6 +34,8 @@ impl Editor {
     }
 
     pub fn cancel_drag(&mut self) {
+        self.visual.drag = None;
+        self.automation = Default::default();
         self.mouse.drag = None;
         self.desk.drag = None;
         if let Some(p) = &mut self.picker {
@@ -70,6 +72,13 @@ impl Editor {
             return;
         }
         let press = prev == 0 && buttons != 0;
+        if self.shell_pointer(c, d, x, y, press, left) {
+            return;
+        }
+        if self.visual.open {
+            self.visual_pointer(c, d, x, y, press, buttons);
+            return;
+        }
         if self.desk.open {
             self.desk_pointer(c, d, x, y, press, left);
             return;
@@ -82,6 +91,13 @@ impl Editor {
             if press && left {
                 self.files.click(x, y, c);
             }
+            return;
+        }
+        if press && left && self.visual_ready(c) && y == 20 && x >= c.cols - 11 {
+            self.open_visual(c);
+            return;
+        }
+        if self.panel_pointer(c, d, x, y, press, buttons) {
             return;
         }
         if press {

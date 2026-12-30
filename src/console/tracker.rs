@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Keyboard tracker. Only edits the engine on the firmware's control turn.
+mod automation;
 mod block;
 mod browser;
 mod desk;
@@ -10,6 +11,8 @@ mod midi;
 mod mixer;
 mod mouse;
 mod roll;
+mod shell;
+mod visuals;
 use super::graphite::{BAR, BASE, BLACK, DIM, FAINT, ICE, SAGE, SAND, SELECT, SIDE, WHITE};
 use super::*;
 use crate::dsp_engine::{BareMetalDspEngine as Dsp, BOOT_PATTERN_COUNT};
@@ -45,6 +48,9 @@ enum Clip {
 
 #[derive(Debug, Default)]
 pub struct Editor {
+    automation: automation::Panel,
+    shell: shell::Shell,
+    visual: visuals::View,
     history: History,
     mouse: mouse::Mouse,
     midi_present: bool,
@@ -133,6 +139,17 @@ impl Editor {
         self.cancel_drag();
         if key == Escape {
             d.midi_silence();
+        }
+        if self.shell_key(key, d, c) {
+            return true;
+        }
+        if self.visual.open {
+            if key == F3 {
+                self.close_visual(c);
+            } else {
+                self.visual_key(key, c, d);
+                return true;
+            }
         }
         if self.desk.open {
             if key == F2 {
@@ -289,6 +306,10 @@ impl Editor {
             };
             return true;
         }
+        if key == Char(b'#') {
+            self.open_visual(c);
+            return true;
+        }
         if self.midi_present && key == Char(b'@') {
             self.toggle_midi(c, d);
             return true;
@@ -375,6 +396,7 @@ impl Editor {
                         continue;
                     }
 
+                    d.curves[i] = Default::default();
                     let pat = &mut d.patterns[i];
 
                     for lane in &mut pat.lanes {
@@ -396,13 +418,14 @@ impl Editor {
             }
 
             F9 => {
-                self.clipboard = Some(Clip::Pattern(PatternData::capture(&d.patterns[p])));
+                self.clipboard = Some(Clip::Pattern(PatternData::capture_full(d, p)));
                 self.copied = Some(p);
                 self.msg = "Pattern copied";
             }
             F10 => {
                 if let Some(Clip::Pattern(clip)) = &self.clipboard {
                     clip.paste(&mut d.patterns[p]);
+                    d.curves[p] = clip.curves.clone();
                     d.player.invalidate_pattern_timing(p);
                     self.msg = "Pattern pasted";
                 } else {
@@ -533,6 +556,18 @@ impl Editor {
 
     pub fn draw(&mut self, c: &mut WorkstationConsole, d: &Dsp, timing: AudioTiming) {
         c.ui_dirty = false;
+        if self.shell.dashboard() {
+            self.draw_dashboard(c, d, timing);
+        } else {
+            self.draw_content(c, d, timing);
+        }
+        self.draw_shell(c, d, timing);
+    }
+    fn draw_content(&mut self, c: &mut WorkstationConsole, d: &Dsp, timing: AudioTiming) {
+        if self.visual.open {
+            self.draw_visual(c, d, timing);
+            return;
+        }
         if self.desk.open {
             self.draw_desk(c, d);
             return;
@@ -895,6 +930,17 @@ impl Editor {
             text!(y, x, main, SELECT, " MIXER ");
         }
         self.draw_mix(c, d);
+        if self.visual_ready(c)
+            && self.order.is_none()
+            && self.tempo.is_none()
+            && !self.rec.active()
+        {
+            c.put_str(20, c.cols - 11, 11, " # VISUALS ", WHITE, SELECT);
+        }
+        if self.has_panel(c) {
+            self.draw_panel(c, d);
+            return;
+        }
         if selection.is_some() {
             text!(
                 25,

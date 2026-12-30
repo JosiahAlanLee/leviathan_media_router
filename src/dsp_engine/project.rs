@@ -2,7 +2,7 @@
 //! LVT1 stores the tracker bank independently of the router configuration.
 //! All integers are little-endian. No native Rust structs are written to FAT.
 use super::*;
-use crate::fat_fs::{FatFsError, FatVolume, MAX_FILE_READ_BYTES};
+use crate::fat_fs::{FatFsError, FatVolume, MAX_SCORE_BYTES};
 use alloc::{vec, vec::Vec};
 
 const FILES: [&str; 2] = ["/SCOREA.LVT", "/SCOREB.LVT"];
@@ -32,7 +32,7 @@ fn percent(x: f32) -> u8 {
 
 impl BareMetalDspEngine {
     fn encode(&self, seq: u32) -> Vec<u8> {
-        let mut v = Vec::with_capacity(MAX_FILE_READ_BYTES);
+        let mut v = Vec::with_capacity(MAX_SCORE_BYTES);
         v.extend(b"LVT1");
         v.extend(seq.to_le_bytes());
         v.extend((self.bpm_tenths as u16).to_le_bytes());
@@ -78,6 +78,22 @@ impl BareMetalDspEngine {
             v.push(self.fx.enabled);
             for n in self.fx.values {
                 v.extend(n.to_le_bytes());
+            }
+        }
+        let mut header = false;
+        for (p, bank) in self.curves.iter().enumerate() {
+            for i in 0..64 {
+                let c = bank.get(i / 8, i % 8);
+                if c == Default::default() {
+                    continue;
+                }
+                if !header {
+                    v.extend(b"AU01");
+                    header = true;
+                }
+                v.extend(((p * 64 + i) as u16).to_le_bytes());
+                v.push(c.shape);
+                v.extend(c.points);
             }
         }
         v.extend(crc(&v).to_le_bytes());
@@ -160,10 +176,8 @@ impl BareMetalDspEngine {
                 }
             }
         }
-        if !buf.is_empty() {
-            if take::<4>(&mut buf)? != *b"FX01" {
-                return None;
-            }
+        if let Some(rest) = buf.strip_prefix(b"FX01") {
+            buf = rest;
             let mut s = fx::Settings::default();
             s.enabled = take::<1>(&mut buf)?[0];
             for n in &mut s.values {
@@ -173,6 +187,29 @@ impl BareMetalDspEngine {
                 return None;
             }
             d.set_fx(s);
+        }
+        if !buf.is_empty() {
+            if take::<4>(&mut buf)? != *b"AU01" || buf.is_empty() {
+                return None;
+            }
+            let mut next = 0;
+            while !buf.is_empty() {
+                let id = u16::from_le_bytes(take(&mut buf)?) as usize;
+                let [shape] = take(&mut buf)?;
+                let points = take::<16>(&mut buf)?;
+                if id < next
+                    || shape > 2
+                    || points.iter().any(|&v| v > 100 && v != automation::EMPTY)
+                {
+                    return None;
+                }
+                d.curves.get_mut(id / 64)?.set(
+                    id / 8 % 8,
+                    id % 8,
+                    automation::Curve { shape, points },
+                );
+                next = id + 1;
+            }
         }
         d.reset_transport();
         buf.is_empty().then_some(d)
@@ -193,7 +230,7 @@ impl BareMetalDspEngine {
     ) -> Result<(), &'static str> {
         let encoded = self.encode(seq);
         vol.write_file(path, &encoded).map_err(|_| "Write failed")?;
-        let mut check = vec![0; MAX_FILE_READ_BYTES];
+        let mut check = vec![0; MAX_SCORE_BYTES];
         let len = vol
             .read_file(path, &mut check)
             .map_err(|_| "Readback failed")?;
@@ -231,7 +268,7 @@ fn latest(
     paths: &[&str],
 ) -> Result<Option<(u32, usize, BareMetalDspEngine)>, &'static str> {
     let mut best = None;
-    let mut data = vec![0; MAX_FILE_READ_BYTES];
+    let mut data = vec![0; MAX_SCORE_BYTES];
     for (i, path) in paths.iter().enumerate() {
         let len = match vol.read_file(path, &mut data) {
             Ok(n) => n,
@@ -259,6 +296,36 @@ fn latest(
 mod tests {
     use super::*;
     use crate::fat_fs::MemFatVolume;
+    #[test]
+    fn full_curve_bank_roundtrips_and_invalid_records_fail() {
+        let mut d = BareMetalDspEngine::new_boot_demo();
+        for b in &mut d.curves {
+            for i in 0..64 {
+                b.set(
+                    i / 8,
+                    i % 8,
+                    automation::Curve {
+                        shape: (i % 3) as u8,
+                        points: [i as u8; 16],
+                    },
+                );
+            }
+        }
+        let mut disk = MemFatVolume::new();
+        d.save_tracker(&mut disk).unwrap();
+        let mut other = BareMetalDspEngine::new_boot_demo();
+        other.load_tracker(&mut disk).unwrap();
+        assert_eq!(other.curves, d.curves);
+        let v = d.encode(2);
+        assert!(v.len() <= MAX_SCORE_BYTES);
+        let end = v.len() - 4;
+        assert!(BareMetalDspEngine::decode(&v[8..end - 1]).is_none());
+        for (offset, bad) in [(19, 254), (18, 4), (17, 3), (1, 101)] {
+            let mut corrupted = v.clone();
+            corrupted[end - offset] = bad;
+            assert!(BareMetalDspEngine::decode(&corrupted[8..end]).is_none());
+        }
+    }
     #[test]
     fn fx_trailer_is_optional_and_checked() {
         let mut d = BareMetalDspEngine::new_boot_demo();

@@ -153,6 +153,38 @@ Use 0–7 for lanes, arrows or Home/End to select, Page Up/Down on compact displ
 
 **Apply** groups the edits into one undo step. **Revert** (Backspace) restores the assigned sound and keeps the picker open. **Cancel** (Esc) restores it and closes the picker. Apply or revert before switching lanes or machines. Use F2 after closing the picker to save the project.
 
+**Navigation.** On grids of at least 96 columns by 25 rows, the top bar links Session, Tracker, Roll, Synth, Mixer, FX, Visuals, Files and System. Click a tab or press `:`, use Left and Right to move the highlight and Enter to switch. Esc leaves keyboard navigation. Smaller grids retain their original shortcuts. Visuals needs at least 100 columns and a local workstation display. The tracker remains the startup view.
+
+The blue tab marks the active view. The transport at the right shares playback with the editor. Files is disabled while playback or MIDI monitoring is active. Wait for silence before opening the boot volume. Apply or cancel a synth preview before switching views. Tempo, order and WAV recording keep their own controls until finished.
+
+**Session.** Click a pattern or use the arrows to select one of the 16 patterns without interrupting playback. The colored strip shows note density per step and a star indicates automation. F5 immediately loops the selection. F6 plays the song order once. Enter opens the selected pattern in Tracker. On grids with at least 38 rows, click a lane and step in the map to open Roll at that position. Esc returns to the editor.
+
+**System.** Inspect the build profile, console dimensions, USB MIDI availability, audio counters, order length, undo history and completed visual frames. This view has no hardware configuration controls.
+
+After building l14-sse2, run `bash scripts/test_navigation.sh both` to check tab selection, pattern navigation, the file guard, visual rendering and stereo playback in separate QEMU/KVM visual and audio passes.
+
+**Synth automation.** Press **8** and choose a lane at the right of the piano roll. On grids of at least 80 columns by 34 rows, the graph below the roll shares its 16 steps. Click any of the eight parameter tabs. A star marks a parameter with points. Left-click to set a point or drag to paint across steps. Right-drag to erase. **Clear** removes all points for this parameter in this pattern.
+
+Choose **Hold** for stepped changes, **Linear** for straight ramps or **Smooth** to ease into and out of each point. The last point connects back to the first. A single point sets a constant value. Empty curves use the preset. A note lock takes priority for its parameter. Values range from 0 to 100% and follow pattern rate and swing.
+
+For a live take, click **Record**, then hold the left button in the graph. This loops the selected pattern. Move up or down to set the value at the playhead. Holding still continues writing each step. Release to disarm and keep the loop playing. Another lap overwrites the steps it crosses. Undo reverses the entire gesture. Full pattern copy, paste and clear include curves.
+
+Stop before saving with **F2**. The optional AU01 extension stores nondefault curves with the score CRC. Older builds cannot read scores containing AU01, so keep a backup before switching versions. After building l14-sse2, run `bash scripts/test_automation.sh both` for separate QEMU/KVM visual and real-time audio checks.
+
+**Visuals.** On the local laptop and workstation profiles, click **# VISUALS** in the tracker or piano roll, or press **#**. The view needs a console grid of at least 100 columns and 25 rows. Use **Space** or **Play** to toggle playback. Click a preset or use **1**, **2** or **3**. **Esc** returns to the previous editor while playback continues.
+
+| Preset | Response | Controls |
+| --- | --- | --- |
+| 1 GYRE | Beat-synced feedback with lane 0 zoom, clip highlights and MIDI color | Warp, Decay, Kick zoom, FX glow, Floor |
+| 2 SCOPE | Eight animated traces following lane envelopes, with trails | Decay |
+| 3 FX RIBBON | Eight level bars with a send and drive halo | FX glow |
+
+Drag a lit slider to adjust it. Right-click to restore its default. Settings are shared across the three presets and last for the session. SCOPE draws an envelope-driven oscillator for each lane. FX glow estimates send activity from stem peaks and send settings. The extra activity strip appears on grids with at least 36 rows.
+
+The three renderers adapt leviathan-visual-deck v0.2.0. Two 480 × 160 pixel planes and eight stem delays are allocated before HDA starts. The local mixer observes stereo stems only while the view is open. The display loop latches one snapshot per frame and draws four rows per eligible poll through the bounded GOP writer. It skips graphics during multi-block audio catch-up. This view does not load video or use networking.
+
+After building l14-sse2, run `bash scripts/test_visuals.sh both` for separate QEMU/KVM screenshot and audio checks. For a longer run, use `VISUAL_CYCLES=16 bash scripts/test_visuals.sh audio`. The guest logs frame counts per preset, maximum display time, audio timing, xruns and misses.
+
 **Editor colors.** The tracker, piano roll and file manager share a CrunchBang-inspired charcoal theme. Slate blue marks the selection. Sand marks the active corner of a block, the pitch cursor and parameter locks. The piano roll draws the current lane in pale blue and other lanes as thin gray lines. Sage follows playback and lights the stereo meters. Amber and red mark high levels and clipping.
 
 **Graphical mixer.** Click **MIXER** or press **!** from the tracker or piano roll. Each strip controls one lane across every pattern. Drag the vertical fader for 0–125% gain and the horizontal sliders for stereo pan, Delay and Space FX sends. Space FX feeds the shared Spoon Bender return. A zero send removes that lane’s additional contribution. Mute preserves the settings. Right-click a control to center pan, clear a send or restore 100% gain. The green tick marks unity. The stereo peaks and clip lights show the master output.
@@ -178,7 +210,7 @@ The L/R meters show sample peaks after limiting and before monitor attenuation. 
 
 **Undo and redo.** A and F work from the grid. In the order editor they still enter pattern IDs. Accepting an order or tempo, pasting, clearing a pattern or clearing the whole bank counts as one edit. Notes, locks, timing, lane levels and mutes are reversible too. Undoing or redoing a bank clear leaves playback stopped. Moving, copying and saving keep redo available. A new edit discards the redo branch. F2 saves the current score, and a successful load starts a fresh history. History stays in RAM for up to 32 edits or 32 stored patterns, whichever fills first. Each block edit uses one pattern slot. A bank clear uses 16 stored patterns.
 
-Each volume holds one active tracker project plus numbered snapshots. The grid's F2 alternates between `SCOREA.LVT` and `SCOREB.LVT` and checks readback. F4 checks the version, CRC and contents, then recovers the newest valid generation. LVT1 stores sixteen 16-row patterns, the order, tempo, fill, ByteBus words, mixer, lane patches and all eight per-step sound locks. Gate, swing and lock values use whole percentages. Shell F2 still saves `LIVE.CFG`, a control snapshot for the router and mixer. Use tracker F2 to preserve music. Only use trusted boot media. Loaded config scripts can issue instrument commands including routing changes.
+Each volume holds one active tracker project plus numbered snapshots. The grid's F2 alternates between `SCOREA.LVT` and `SCOREB.LVT` and checks readback. F4 checks the version, CRC and contents, then recovers the newest valid generation. LVT1 stores sixteen 16-row patterns, the order, tempo, fill, ByteBus words, mixer, lane patches, synth automation and all eight per-step sound locks. Gate, swing and lock values use whole percentages. Shell F2 still saves `LIVE.CFG`, a control snapshot for the router and mixer. Use tracker F2 to preserve music. Only use trusted boot media. Loaded config scripts can issue instrument commands including routing changes.
 
 **File manager.** Stop playback and let the tail finish. Click **FILES** in the grid or piano roll, or press the backtick key. The charcoal, CrunchBang-inspired Places sidebar filters the boot volume root by recovery scores, snapshots and recordings. Select a row, then **Open** and **Replace** to load that exact generation and clear undo history. Cancel preserves the score. WAV rows show metadata only.
 

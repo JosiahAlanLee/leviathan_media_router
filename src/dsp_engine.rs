@@ -25,10 +25,12 @@ use crate::router::{
     MIN_BPM_TENTHS, PAN_MAX_MILLIS, PAN_MIN_MILLIS, SEND_MAX_MILLIS,
 };
 
+pub(crate) mod automation;
 pub(crate) mod fx;
 mod live;
 mod meter;
 mod project;
+pub(crate) mod visual;
 
 /// Number of pre-allocated in-place patterns in the bare-metal boot score bank.
 pub const BOOT_PATTERN_COUNT: usize = 16;
@@ -49,6 +51,7 @@ const HIST_BIN_WIDTH_PERMILLE: u32 = 125;
 pub struct BareMetalDspEngine {
     pub(crate) player: SongPlayer,
     pub(crate) patterns: Box<[Pattern; BOOT_PATTERN_COUNT]>,
+    pub(crate) curves: alloc::vec::Vec<automation::Bank>,
     rack: Box<SynthRack>,
     live: live::LiveInput,
     pub(crate) fx: fx::Settings,
@@ -163,6 +166,7 @@ impl BareMetalDspEngine {
         Self {
             player,
             patterns,
+            curves: alloc::vec![Default::default();BOOT_PATTERN_COUNT],
             rack,
             live: Default::default(),
             fx: Default::default(),
@@ -299,10 +303,22 @@ impl BareMetalDspEngine {
         out_pcm: &mut [[i16; 2]; HDA_QUANTUM_FRAMES],
         render_elapsed_us: Option<u64>,
     ) {
+        self.render_inner(remote_word, out_pcm, render_elapsed_us, None);
+    }
+    fn render_inner(
+        &mut self,
+        remote_word: Option<u8>,
+        out_pcm: &mut [[i16; 2]; HDA_QUANTUM_FRAMES],
+        render_elapsed_us: Option<u64>,
+        mut tap: Option<&mut visual::Tap>,
+    ) {
         let samples = CaptureSamples::default();
         let pattern_slice = self.patterns.as_slice();
 
-        for slot in out_pcm.iter_mut() {
+        let mut saved = [None; 8];
+        let mut previous = None;
+        let mut previous_row = 0;
+        for (sample, slot) in out_pcm.iter_mut().enumerate() {
             let (mut cv, retrigger) = self.player.step_sample(pattern_slice);
             // Count pattern starts, including repeated IDs. Suppress the first
             // sample of the next pass but let the synth release its tails.
@@ -337,10 +353,35 @@ impl BareMetalDspEngine {
                 self.local_word = None;
             }
 
+            // Match the player's swung boundaries, including launches inside this buffer.
+            let current = (cv.run_v > 2.5 && self.curves[cv.score_pattern].active())
+                .then_some(cv.score_pattern);
+            if current != previous && previous.is_some() {
+                automation::restore(&mut self.rack, &mut saved);
+            }
+            if let Some(i) = current {
+                if current != previous || retrigger || sample % 16 == 0 || cv.row != previous_row {
+                    let p = &pattern_slice[i];
+                    let start = p.row_fraction(cv.row);
+                    let phase = ((cv.beat - cv.score_pattern_start) / p.duration_beats()) as f32;
+                    let t = ((phase - start) / (p.row_fraction(cv.row + 1) - start)).clamp(0., 1.);
+                    self.curves[i].apply(&mut self.rack, &mut saved, cv.row, t);
+                }
+            }
+            previous_row = cv.row;
+            previous = current;
             self.live.apply(&mut cv);
-            let ((left, right), _) =
+            let ((left, right), _) = if let Some(t) = tap.as_deref_mut() {
+                let mut stems = [[0.; 2]; 8];
+                let stereo =
+                    self.rack
+                        .render_session_with_stems(&cv, &samples, &mut stems, &mut t.delays);
+                t.observe(stems, cv.beat);
+                stereo
+            } else {
                 self.rack
-                    .render_session_with_lan_word(&cv, &samples, None, &mut [], remote_word);
+                    .render_session_with_lan_word(&cv, &samples, None, &mut [], remote_word)
+            };
             let pcm = quantize_stereo_i16(left, right);
             *slot = pcm;
 
@@ -354,6 +395,9 @@ impl BareMetalDspEngine {
             }
         }
 
+        if previous.is_some() {
+            automation::restore(&mut self.rack, &mut saved);
+        }
         self.live.tick();
         let peaks = self.rack.master_peaks();
         self.meter.push(peaks);

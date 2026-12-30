@@ -17,6 +17,8 @@ pub const MAX_PATH_BYTES: usize = 128;
 pub const MAX_ENTRY_NAME_BYTES: usize = 48;
 /// Maximum entries returned in a single directory listing snapshot.
 pub const MAX_DIR_ENTRIES: usize = 64;
+/// Space for all 1,024 automation curves plus the base score and FX.
+pub(crate) const MAX_SCORE_BYTES: usize = 48 * 1024;
 /// Maximum script or text file payload read into memory (`32 KiB`).
 pub const MAX_FILE_READ_BYTES: usize = 32 * 1024;
 
@@ -658,6 +660,9 @@ impl FatVolume for UefiFatVolume {
             return Err(FatFsError::ProtectedFile);
         }
         if data.len() > MAX_FILE_READ_BYTES
+            && !(clean.ends_with(".LVT")
+                && tracker_file(&clean[1..])
+                && data.len() <= MAX_SCORE_BYTES)
             && !(clean.starts_with("/TAKE")
                 && clean.ends_with(".WAV")
                 && data.len() <= crate::recorder::LIMIT)
@@ -951,6 +956,9 @@ impl FatVolume for MemFatVolume {
             return Err(FatFsError::ProtectedFile);
         }
         if data.len() > MAX_FILE_READ_BYTES
+            && !(clean.ends_with(".LVT")
+                && tracker_file(&clean[1..])
+                && data.len() <= MAX_SCORE_BYTES)
             && !(clean.starts_with("/TAKE")
                 && clean.ends_with(".WAV")
                 && data.len() <= crate::recorder::LIMIT)
